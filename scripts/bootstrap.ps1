@@ -126,8 +126,11 @@ foreach ($prof in $rawJson.profiles) {
         $fecLines = if ($prof.id -match "wired" -or $prof.id -match "roam") { @("fec_percentage = 5") } else { @() }
         $lines = @(
             "adapter_name = $adapterName",
+            "always_use_virtual_display = enabled",
             "capture = wgc",
             "dd_configuration_option = ensure_active",
+            "dd_config_revert_delay = 5",
+            "dd_config_revert_on_disconnect = enabled",
             "dd_manual_refresh_rate = $($prof.display.refresh_rate)",
             "dd_manual_resolution = $($prof.display.resolution)",
             "dd_refresh_rate_option = manual",
@@ -140,7 +143,7 @@ foreach ($prof in $rawJson.profiles) {
             "hide_tray_controls = disabled",
             "log_path = $(Join-Path $targetDir 'sunshine.log')",
             "min_fps_factor = 1",
-            "minimum_fps_target = 60",
+            "minimum_fps_target = 0",
             "nvenc_preset = 1",
             "output_name = $($prof.display.output_name)",
             "port = $($prof.port_base)",
