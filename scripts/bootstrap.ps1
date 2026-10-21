@@ -118,32 +118,36 @@ foreach ($prof in $rawJson.profiles) {
         Write-Host "  [+] Initialized apps list: $appsPath"
     }
 
-    # 3. Generate sunshine.conf
+    # 3. Generate sunshine.conf (only if missing or explicitly forced)
     $confPath = Join-Path $targetDir "sunshine.conf"
-    $adapterName = if ($rawJson.general.adapter_name) { $rawJson.general.adapter_name } else { "NVIDIA GeForce RTX 5080 Laptop GPU" }
-    $encoderType = if ($rawJson.general.encoder) { $rawJson.general.encoder } else { "nvenc" }
-    $lines = @(
-        "adapter_name = $adapterName",
-        "always_use_virtual_display = $(if ($prof.display.virtual_display) { 'enabled' } else { 'disabled' })",
-        "dd_configuration_option = verify_only",
-        "dd_manual_refresh_rate = $($prof.display.refresh_rate)",
-        "dd_manual_resolution = $($prof.display.resolution)",
-        "dd_refresh_rate_option = manual",
-        "dd_resolution_option = manual",
-        "double_refreshrate = $(if ($prof.display.double_refreshrate) { 'enabled' } else { 'disabled' })",
-        "encoder = $encoderType",
-        "file_apps = $appsPath",
-        "file_state = $statePath",
-        "log_path = $(Join-Path $targetDir 'sunshine.log')",
-        "output_name = $($prof.display.output_name)",
-        "port = $($prof.port_base)",
-        'server_cmd = [{"cmd":"bubbles.scr","elevated":false,"name":"Bubbles"}]',
-        "stream_audio = disabled",
-        "sunshine_name = $($prof.name)",
-        "upnp = disabled"
-    )
-    [System.IO.File]::WriteAllLines($confPath, $lines, [System.Text.UTF8Encoding]::new($false))
-    Write-Host "  [+] Config written: $confPath"
+    if (-not (Test-Path $confPath) -or $ForceRebuild) {
+        $adapterName = if ($rawJson.general.adapter_name) { $rawJson.general.adapter_name } else { "NVIDIA GeForce RTX 5080 Laptop GPU" }
+        $encoderType = if ($rawJson.general.encoder) { $rawJson.general.encoder } else { "nvenc" }
+        $lines = @(
+            "adapter_name = $adapterName",
+            "always_use_virtual_display = $(if ($prof.display.virtual_display) { 'enabled' } else { 'disabled' })",
+            "dd_configuration_option = verify_only",
+            "dd_manual_refresh_rate = $($prof.display.refresh_rate)",
+            "dd_manual_resolution = $($prof.display.resolution)",
+            "dd_refresh_rate_option = manual",
+            "dd_resolution_option = manual",
+            "double_refreshrate = $(if ($prof.display.double_refreshrate) { 'enabled' } else { 'disabled' })",
+            "encoder = $encoderType",
+            "file_apps = $appsPath",
+            "file_state = $statePath",
+            "log_path = $(Join-Path $targetDir 'sunshine.log')",
+            "output_name = $($prof.display.output_name)",
+            "port = $($prof.port_base)",
+            'server_cmd = [{"cmd":"bubbles.scr","elevated":false,"name":"Bubbles"}]',
+            "stream_audio = disabled",
+            "sunshine_name = $($prof.name)",
+            "upnp = disabled"
+        )
+        [System.IO.File]::WriteAllLines($confPath, $lines, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "  [+] Config written: $confPath"
+    } else {
+        Write-Host "  [=] Retaining existing config: $confPath"
+    }
 
     # 4. Firewall Automation - Always enforce Universal Inbound Allow rules
     $ruleNameAllow = "Apollo $($prof.name) Allow"

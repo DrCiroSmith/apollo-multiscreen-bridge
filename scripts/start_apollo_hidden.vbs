@@ -9,7 +9,7 @@ If Not fso.FileExists(psScript) Then
     psScript = fso.BuildPath(scriptDir, "launch_and_heal.ps1")
 End If
 
-cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psScript & """"
+cmd = """C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psScript & """"
 
 Set shell = CreateObject("WScript.Shell")
 shell.Run cmd, 0, False
