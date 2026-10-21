@@ -126,13 +126,12 @@ foreach ($prof in $rawJson.profiles) {
         $fecLines = if ($prof.id -match "wired" -or $prof.id -match "roam") { @("fec_percentage = 5") } else { @() }
         $lines = @(
             "adapter_name = $adapterName",
-            "always_use_virtual_display = $(if ($prof.display.virtual_display) { 'enabled' } else { 'disabled' })",
+            "capture = wgc",
             "dd_configuration_option = ensure_active",
             "dd_manual_refresh_rate = $($prof.display.refresh_rate)",
             "dd_manual_resolution = $($prof.display.resolution)",
             "dd_refresh_rate_option = manual",
             "dd_resolution_option = manual",
-            "double_refreshrate = $(if ($prof.display.double_refreshrate) { 'enabled' } else { 'disabled' })",
             "encoder = $encoderType"
         ) + $fecLines + @(
             "file_apps = $appsPath",
