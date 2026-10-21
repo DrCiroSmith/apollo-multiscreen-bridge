@@ -136,7 +136,10 @@ foreach ($prof in $rawJson.profiles) {
         ) + $fecLines + @(
             "file_apps = $appsPath",
             "file_state = $statePath",
+            "framerate_limit = 0",
+            "hide_tray_controls = disabled",
             "log_path = $(Join-Path $targetDir 'sunshine.log')",
+            "min_fps_factor = 1",
             "minimum_fps_target = 60",
             "nvenc_preset = 1",
             "output_name = $($prof.display.output_name)",
@@ -144,6 +147,7 @@ foreach ($prof in $rawJson.profiles) {
             'server_cmd = [{"cmd":"bubbles.scr","elevated":false,"name":"Bubbles"}]',
             "stream_audio = disabled",
             "sunshine_name = $($prof.name)",
+            "tray = enabled",
             "upnp = disabled"
         )
         [System.IO.File]::WriteAllLines($confPath, $lines, [System.Text.UTF8Encoding]::new($false))
