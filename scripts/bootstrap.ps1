@@ -123,19 +123,23 @@ foreach ($prof in $rawJson.profiles) {
     if (-not (Test-Path $confPath) -or $ForceRebuild) {
         $adapterName = if ($rawJson.general.adapter_name) { $rawJson.general.adapter_name } else { "NVIDIA GeForce RTX 5080 Laptop GPU" }
         $encoderType = if ($rawJson.general.encoder) { $rawJson.general.encoder } else { "nvenc" }
+        $fecLines = if ($prof.id -match "wired" -or $prof.id -match "roam") { @("fec_percentage = 5") } else { @() }
         $lines = @(
             "adapter_name = $adapterName",
             "always_use_virtual_display = $(if ($prof.display.virtual_display) { 'enabled' } else { 'disabled' })",
-            "dd_configuration_option = verify_only",
+            "dd_configuration_option = ensure_active",
             "dd_manual_refresh_rate = $($prof.display.refresh_rate)",
             "dd_manual_resolution = $($prof.display.resolution)",
             "dd_refresh_rate_option = manual",
             "dd_resolution_option = manual",
             "double_refreshrate = $(if ($prof.display.double_refreshrate) { 'enabled' } else { 'disabled' })",
-            "encoder = $encoderType",
+            "encoder = $encoderType"
+        ) + $fecLines + @(
             "file_apps = $appsPath",
             "file_state = $statePath",
             "log_path = $(Join-Path $targetDir 'sunshine.log')",
+            "minimum_fps_target = 60",
+            "nvenc_preset = 1",
             "output_name = $($prof.display.output_name)",
             "port = $($prof.port_base)",
             'server_cmd = [{"cmd":"bubbles.scr","elevated":false,"name":"Bubbles"}]',
