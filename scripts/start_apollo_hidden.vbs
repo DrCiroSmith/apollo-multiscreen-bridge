@@ -3,7 +3,11 @@
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-psScript = fso.BuildPath(scriptDir, "launch_and_heal.ps1")
+
+psScript = "C:\ApolloProject\run_workstation_bridge.ps1"
+If Not fso.FileExists(psScript) Then
+    psScript = fso.BuildPath(scriptDir, "launch_and_heal.ps1")
+End If
 
 cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psScript & """"
 

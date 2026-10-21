@@ -1,14 +1,18 @@
 # Apollo Multi-Screen Bridge - Dynamic Bootstrap & Config Generator
 [CmdletBinding()]
 param(
-    [string]$ProfilesPath = "$PSScriptRoot\..\config\profiles.json",
+    [string]$ProfilesPath = "",
     [switch]$ForceRebuild = $false
 )
 
 $ErrorActionPreference = "Stop"
 
+if (-not $ProfilesPath) {
+    $ProfilesPath = Join-Path $PSScriptRoot "..\config\profiles.json"
+}
+
 if (-not (Test-Path $ProfilesPath)) {
-    $samplePath = "$PSScriptRoot\..\config\profiles.sample.json"
+    $samplePath = Join-Path $PSScriptRoot "..\config\profiles.sample.json"
     if (Test-Path $samplePath) {
         Write-Host "Profiles config not found. Generating from sample: $samplePath" -ForegroundColor Yellow
         Copy-Item $samplePath $ProfilesPath -Force
@@ -116,13 +120,18 @@ foreach ($prof in $rawJson.profiles) {
 
     # 3. Generate sunshine.conf
     $confPath = Join-Path $targetDir "sunshine.conf"
+    $adapterName = if ($rawJson.general.adapter_name) { $rawJson.general.adapter_name } else { "NVIDIA GeForce RTX 5080 Laptop GPU" }
+    $encoderType = if ($rawJson.general.encoder) { $rawJson.general.encoder } else { "nvenc" }
     $lines = @(
+        "adapter_name = $adapterName",
         "always_use_virtual_display = $(if ($prof.display.virtual_display) { 'enabled' } else { 'disabled' })",
+        "dd_configuration_option = verify_only",
         "dd_manual_refresh_rate = $($prof.display.refresh_rate)",
         "dd_manual_resolution = $($prof.display.resolution)",
         "dd_refresh_rate_option = manual",
         "dd_resolution_option = manual",
         "double_refreshrate = $(if ($prof.display.double_refreshrate) { 'enabled' } else { 'disabled' })",
+        "encoder = $encoderType",
         "file_apps = $appsPath",
         "file_state = $statePath",
         "log_path = $(Join-Path $targetDir 'sunshine.log')",
@@ -133,37 +142,23 @@ foreach ($prof in $rawJson.profiles) {
         "sunshine_name = $($prof.name)",
         "upnp = disabled"
     )
-    Set-Content -Path $confPath -Value $lines -Encoding utf8
+    [System.IO.File]::WriteAllLines($confPath, $lines, [System.Text.UTF8Encoding]::new($false))
     Write-Host "  [+] Config written: $confPath"
 
-    # 4. Firewall Automation
-    if ($prof.network.enforce_wired_only -and $prof.network.block_on_interfaces) {
-        foreach ($blockIf in $prof.network.block_on_interfaces) {
-            $ruleNameTcp = "Block $($prof.name) on $blockIf TCP"
-            $ruleNameUdp = "Block $($prof.name) on $blockIf UDP"
-            Remove-NetFirewallRule -DisplayName "$ruleNameTcp*" -ErrorAction SilentlyContinue
-            Remove-NetFirewallRule -DisplayName "$ruleNameUdp*" -ErrorAction SilentlyContinue
+    # 4. Firewall Automation - Always enforce Universal Inbound Allow rules
+    $ruleNameAllow = "Apollo $($prof.name) Allow"
+    Remove-NetFirewallRule -DisplayName "$ruleNameAllow*" -ErrorAction SilentlyContinue
+    
+    $pBase = $prof.port_base
+    $tcpPorts = "$($pBase - 5),$pBase,$($pBase + 1),$($pBase + 21)"
+    $udpPorts = "$($pBase + 9),$($pBase + 10),$($pBase + 11),$($pBase + 13),$($pBase + 21)"
 
-            $pBase = $prof.port_base
-            $tcpPorts = "$($pBase - 5),$pBase,$($pBase + 1),$($pBase + 21)"
-            $udpPorts = "$($pBase + 9),$($pBase + 10),$($pBase + 11),$($pBase + 13),$($pBase + 21)"
+    New-NetFirewallRule -DisplayName "$ruleNameAllow TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort ($tcpPorts -split ',') -Profile Any | Out-Null
+    New-NetFirewallRule -DisplayName "$ruleNameAllow UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort ($udpPorts -split ',') -Profile Any | Out-Null
+    Write-Host "  [+] Firewall enforced: Universal Inbound Allow ($pBase) on Profile Any" -ForegroundColor Cyan
 
-            New-NetFirewallRule -DisplayName $ruleNameTcp -Direction Inbound -Action Block -InterfaceAlias $blockIf -Protocol TCP -LocalPort ($tcpPorts -split ',') | Out-Null
-            New-NetFirewallRule -DisplayName $ruleNameUdp -Direction Inbound -Action Block -InterfaceAlias $blockIf -Protocol UDP -LocalPort ($udpPorts -split ',') | Out-Null
-            Write-Host "  [!] Firewall enforced: Blocked on $blockIf (Wired Exclusive)" -ForegroundColor Yellow
-        }
-    } else {
-        $ruleNameAllow = "Apollo $($prof.name) Allow"
-        Remove-NetFirewallRule -DisplayName "$ruleNameAllow*" -ErrorAction SilentlyContinue
-        
-        $pBase = $prof.port_base
-        $tcpPorts = "$($pBase - 5),$pBase,$($pBase + 1),$($pBase + 21)"
-        $udpPorts = "$($pBase + 9),$($pBase + 10),$($pBase + 11),$($pBase + 13),$($pBase + 21)"
-
-        New-NetFirewallRule -DisplayName "$ruleNameAllow TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort ($tcpPorts -split ',') -Profile Any | Out-Null
-        New-NetFirewallRule -DisplayName "$ruleNameAllow UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort ($udpPorts -split ',') -Profile Any | Out-Null
-        Write-Host "  [+] Firewall enforced: Universal Inbound Allow ($pBase)" -ForegroundColor Cyan
-    }
+    # Clean up any legacy block rules
+    Remove-NetFirewallRule -DisplayName "Block $($prof.name)*" -ErrorAction SilentlyContinue
 }
 
 Write-Host "`n[SUCCESS] Bootstrap complete. All instances synthesized with distinct UniqueIDs." -ForegroundColor Green

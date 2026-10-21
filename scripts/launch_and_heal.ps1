@@ -41,7 +41,9 @@ function Sync-WiredPriorityAndGating {
     $roamTcpRule = "Apollo Roam Gating (Wired Active Block TCP)"
     $roamUdpRule = "Apollo Roam Gating (Wired Active Block UDP)"
 
-    if ($wiredNic -and $wiredNic.Status -eq "Up") {
+    $wiredIp = Get-NetIPAddress -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "169.254.*" -and $_.IPAddress -ne "0.0.0.0" } | Select-Object -First 1
+    $isWiredValid = ($wiredNic -and $wiredNic.Status -eq "Up" -and $wiredIp)
+    if ($isWiredValid)
         # 1. Enforce lowest metric on direct link (Priority 2)
         $targetMetric = if ($wiredProfile.network.priority_metric) { $wiredProfile.network.priority_metric } else { 2 }
         $currentWired = Get-NetIPInterface -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue
@@ -68,20 +70,20 @@ function Sync-WiredPriorityAndGating {
             }
         }
 
-        # 4. Roam Gating: Block Roam instance on Wi-Fi while direct cable is docked
-        if ($roamProfile) {
-            $existingRule = Get-NetFirewallRule -DisplayName $roamTcpRule -ErrorAction SilentlyContinue
-            if (-not $existingRule) {
-                $pBase = $roamProfile.port_base
-                $pWeb  = $roamProfile.webui_port
-                $tcpPorts = "$($pBase - 5),$pBase,$pWeb,$($pBase + 21)"
-                $udpPorts = "$($pBase + 9),$($pBase + 10),$($pBase + 11),$($pBase + 13),$($pBase + 21)"
+        # 4. Roam Gating: Disabled to keep all profiles open and discoverable
+        Remove-NetFirewallRule -DisplayName $roamTcpRule -ErrorAction SilentlyContinue
+        Remove-NetFirewallRule -DisplayName $roamUdpRule -ErrorAction SilentlyContinue
 
-                New-NetFirewallRule -DisplayName $roamTcpRule -Direction Inbound -Action Block -InterfaceAlias "Wi-Fi" -Protocol TCP -LocalPort ($tcpPorts -split ',') | Out-Null
-                New-NetFirewallRule -DisplayName $roamUdpRule -Direction Inbound -Action Block -InterfaceAlias "Wi-Fi" -Protocol UDP -LocalPort ($udpPorts -split ',') | Out-Null
-                if (-not $Silent) { Write-Host "  [!] Roam Gating Active: Blocked Roam ports on Wi-Fi while direct link is docked." -ForegroundColor Yellow }
-            }
-        }
+
+
+
+
+
+
+
+
+
+
     } else {
         # Direct link is down/unplugged -> restore wireless roaming
         $currentWifi = Get-NetIPInterface -InterfaceAlias "Wi-Fi" -AddressFamily IPv4 -ErrorAction SilentlyContinue
@@ -181,7 +183,8 @@ foreach ($prof in $rawJson.profiles) {
 
     if (-not $NoGui) { Write-Host "  [>] Launching $($prof.name) (Port: $($prof.port_base), Dir: $($prof.config_dir))..." -ForegroundColor Cyan }
     
-    $proc = Start-Process -FilePath $sunshineBin -ArgumentList "`"$confFile`"" -WorkingDirectory $targetDir -PassThru -WindowStyle Hidden
+    $proc = Start-Process -FilePath $sunshineBin -ArgumentList "`"$confFile`"" -WorkingDirectory $sunshineDir -PassThru -WindowStyle Hidden
+    try { $proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High } catch {}
     
     if ($proc -and -not $proc.HasExited) {
         $launched += [PSCustomObject]@{
@@ -229,3 +232,5 @@ if (-not $NoGui) {
     Write-Host "==========================================================" -ForegroundColor Green
     $summary | Format-Table -AutoSize
 }
+
+
