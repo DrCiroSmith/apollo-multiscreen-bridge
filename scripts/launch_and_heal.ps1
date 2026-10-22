@@ -43,7 +43,7 @@ function Sync-WiredPriorityAndGating {
 
     $wiredIp = Get-NetIPAddress -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "169.254.*" -and $_.IPAddress -ne "0.0.0.0" } | Select-Object -First 1
     $isWiredValid = ($wiredNic -and $wiredNic.Status -eq "Up" -and $wiredIp)
-    if ($isWiredValid)
+    if ($isWiredValid) {
         # 1. Enforce lowest metric on direct link (Priority 2)
         $targetMetric = if ($wiredProfile.network.priority_metric) { $wiredProfile.network.priority_metric } else { 2 }
         $currentWired = Get-NetIPInterface -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue
