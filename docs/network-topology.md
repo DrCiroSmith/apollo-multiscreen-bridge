@@ -1,102 +1,220 @@
 # Network Topology & Routing Architecture
 
-This document describes the network architecture, routing policies, and firewall rules utilized by **Apollo Multi-Screen Bridge** to achieve deterministic wired-first streaming with seamless wireless roaming.
+This document describes the network architecture, routing policies, and firewall rules used by **Apollo Multi-Screen Bridge** to achieve deterministic wired-first streaming with seamless wireless roaming for the **Xiaomi Pad 7 Pro** (and any RNDIS/USB-C Ethernet client).
 
 ---
 
 ## 1. High-Level Architecture Overview
 
-Modern high-refresh, ultra-high-resolution streaming (e.g., 5K 60Hz and 1920x1440 120Hz) requires gigabit throughput with sub-millisecond network jitter. To avoid interference, bandwidth bottlenecks, and Moonlight client confusion, traffic is segregated into dedicated instances and network pathways:
+Modern high-refresh 3:2 streaming (`3200x2136 @ 144Hz` native, `2400x1600 @ 120Hz` scaled) requires gigabit throughput with sub-millisecond network jitter. Traffic is segregated into dedicated instances and network pathways:
 
 ```
-+---------------------------------------------------------------------------------------+
-|                                    WINDOWS HOST                                       |
-|                                                                                       |
-|  [Instance 1: iPad Wired]         [Instance 2: iMac 5K]        [Instance 3: iPad Roam]|
-|    Port: 47989, WebUI: 47990        Port: 48089, WebUI: 48090    Port: 48189, WebUI: 48190|
-|    UniqueID: UUID-ALPHA             UniqueID: UUID-BETA          UniqueID: UUID-GAMMA |
-|    Bound: \\.\DISPLAY20             Bound: \\.\DISPLAY21         Bound: \\.\DISPLAY20 |
-+---------------------------------------------------------------------------------------+
-            |                                  |                            |
-    (Direct Cat 8 / USB-C)             (Direct Cat 8 RJ45)           (Wi-Fi / Tailscale)
-   Subnet: 192.168.100.0/24           Subnet: 192.168.200.0/24       Subnet: 192.168.1.0/24
-    Metric: 5 (High Priority)          Metric: 20                   Metric: 30 (Fallback)
-            |                                  |                            |
-            v                                  v                            v
-    [ iPad Pro M4 (Docked) ]           [ iMac 27" 5K Retina ]        [ iPad Pro M4 (Mobile) ]
++--------------------------------------------------------------------------------------------------+
+|                                   WINDOWS HOST (ASUS ROG Strix 18)                              |
+|                                   RTX 5080 Laptop GPU — NVENC                                   |
+|                                                                                                  |
+|  [Instance 1: iPad Wired]      [Instance 2: iMac]        [Instance 3: iPad Roam]  [Instance 4]  |
+|    Port: 47989 / 47990           Port: 48089 / 48090        Port: 48189 / 48190    Port: 48289  |
+|    Display 2 (SudoVDA)           Display 3 (SudoVDA)        Display 2 (SudoVDA)    Display 1    |
+|    3200x2136 @ 144Hz             3840x2160 @ 60Hz            2400x1600 @ 120Hz     Internal     |
++--------------------------------------------------------------------------------------------------+
+           |                              |                           |                   |
+  USB-C Realtek 5GbE              Cat 8 Direct RJ45          Wi-Fi / Tailscale      Wi-Fi (mirror)
+  Ethernet 2 (ifIndex 5)          Ethernet (ifIndex 15)       Intel BE200            Intel BE200
+  192.168.3.1 / .3.0/24           192.168.13.1 / .13.0/24    192.168.1.102          192.168.1.102
+  Metric: 2 (docked)              Metric: 20                  Metric: 30 (roaming)   Metric: 30
+  MAC: 8C-AE-4C-B7-1D-C2                                      Metric: 50 (docked)
+           |                              |                           |
+           v                              v                           v
+  [ Xiaomi Pad 7 Pro ]           [ iMac 27" 5K Retina ]     [ Xiaomi Pad 7 Pro ]
+  (USB-C docked — primary)       (direct Cat 8 — always)    (wireless — undocked fallback)
 ```
 
 ---
 
-## 2. Deterministic Wired Priority via Interface Metrics
+## 2. Xiaomi Pad 7 Pro USB-C Ethernet Topology
+
+The Xiaomi Pad 7 Pro connects over **USB-C Ethernet** via the Android RNDIS / CDC-NCM network adapter. When the USB-C cable is plugged in, Windows sees a new NIC:
+
+| Property | Value |
+|---|---|
+| **Windows Alias** | `Ethernet 2` |
+| **Driver** | Realtek USB 5GbE Family Controller |
+| **ifIndex** | 5 |
+| **MAC** | `8C-AE-4C-B7-1D-C2` |
+| **Host IP (static)** | `192.168.3.1` |
+| **Subnet** | `192.168.3.0/24` |
+| **Link speed** | Up to 5 Gbps |
+| **Status when unplugged** | `NotPresent` (NIC disappears from device list) |
+
+> [!IMPORTANT]
+> Unlike a wired Ethernet adapter that shows `Disconnected` when unplugged, Android RNDIS NICs **completely disappear** from Windows (`Get-NetAdapter` returns nothing) when the USB cable is removed. The link watcher must handle `$null` returns from `Get-NetAdapter` gracefully (treat as `NotPresent` = link down).
+
+### Moonlight Connection URIs
+
+| State | URI |
+|---|---|
+| **Docked (wired primary)** | `moonlight://192.168.3.1:47989/?app=Desktop` |
+| **Undocked (Wi-Fi roam)** | `moonlight://192.168.1.102:48189/?app=Desktop` |
+| **Remote (Tailscale)** | `moonlight://<tailscale-ip>:48189/?app=Desktop` |
+
+---
+
+## 3. Deterministic Wired Priority via Interface Metrics & Roam Gating
 
 ### The Problem
-When a client device (such as an iPad) has both Wi-Fi enabled and a direct USB-C Ethernet connection docked:
-1. Windows Network stack defaults to balancing or using the primary default gateway interface.
-2. If packets route through the home Wi-Fi access point, round-trip latency spikes from **0.2ms** to **8-15ms**, and frames drop during bursts.
-3. Turning off Wi-Fi on the client device every time it docks is cumbersome and breaks AirDrop, Apple Pencil handoff, and notifications.
 
-### The Solution: Link-Aware Sensing, Route Precedence & Roam Gating
-Windows evaluates routes using metric costs. Lower metric numbers mean higher priority.
-1. **Dynamic Interface Metrics:**
-   - When the direct link adapter (`Ethernet 2` / `Ethernet 4`) is detected **Up**, `launch_and_heal.ps1` sets its metric to **2** (highest priority) and deprioritizes `Wi-Fi` to **50**:
-     ```powershell
-     Set-NetIPInterface -InterfaceAlias "Ethernet 2" -InterfaceMetric 2
-     Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric 50
-     ```
-2. **Subnet Route Precedence:**
-   - Enforces `RouteMetric 1` for the direct link subnet (e.g. `192.168.100.0/24`), ensuring packets strictly exit the wired NIC:
-     ```powershell
-     Set-NetRoute -DestinationPrefix "192.168.100.0/24" -InterfaceAlias "Ethernet 2" -RouteMetric 1
-     ```
-3. **Dynamic Roam Instance Gating (Firewall Hold):**
-   - While the direct cable has carrier/link up, an inbound firewall rule dynamically blocks Roam ports (`48184`, `48189`, `48190`, `48210` TCP / `48198-48210` UDP) on the `Wi-Fi` interface.
-   - Moonlight on the iPad sees `Apollo-iPad Roam` as offline while docked, forcing traffic over `Apollo-iPad Wired` (47989) with 0ms latency.
-   - When undocked, the gating rule drops and Wi-Fi metric restores to 30, seamlessly opening wireless roaming.
+When the Xiaomi Pad 7 Pro has both Wi-Fi enabled and a direct USB-C Ethernet connection:
+1. Without intervention, Moonlight can connect to **both** `Apollo-iPad Wired` (47989) and `Apollo-iPad Roam` (48189) simultaneously, spawning two SudoVDA virtual heads and creating a ghost display.
+2. Windows metric auto-assignment can cause packets to route via Wi-Fi even when the USB-C link is faster.
+
+### The Solution: Three-Layer Enforcement
+
+#### Layer 1 — Interface Metric Precedence
+
+| Adapter | Docked (USB-C active) | Undocked (USB-C absent) |
+|---|---|---|
+| `Ethernet 2` (USB-C) | Metric **2** (highest priority) | NIC absent |
+| `Ethernet` (Cat 8 iMac) | Metric **20** (always) | Metric **20** |
+| `Wi-Fi` | Metric **50** (deprioritized) | Metric **30** (normal) |
+
+```powershell
+# When USB-C docks:
+Set-NetIPInterface -InterfaceAlias "Ethernet 2" -InterfaceMetric 2
+Set-NetIPInterface -InterfaceAlias "Wi-Fi"      -InterfaceMetric 50
+
+# When USB-C unplugs:
+Set-NetIPInterface -InterfaceAlias "Wi-Fi"      -InterfaceMetric 30
+```
+
+#### Layer 2 — Subnet Route Metric
+
+Enforces `RouteMetric 1` for the `192.168.3.0/24` direct-link subnet, guaranteeing packets strictly exit the USB-C NIC:
+
+```powershell
+Set-NetRoute -DestinationPrefix "192.168.3.0/24" -InterfaceAlias "Ethernet 2" -RouteMetric 1
+```
+
+#### Layer 3 — Dynamic Roam Gating (Firewall Toggle)
+
+While the USB-C cable is connected, inbound Windows Firewall rules **disable** `Apollo-iPad Roam` on the `Wi-Fi` interface. The rules are **toggled** (not removed) so they persist across sessions:
+
+```powershell
+# Wired docked → block Roam on Wi-Fi
+Set-NetFirewallRule -DisplayName "Apollo Roam Gating (Wired Active Block TCP)" -Enabled True
+Set-NetFirewallRule -DisplayName "Apollo Roam Gating (Wired Active Block UDP)" -Enabled True
+
+# Wired removed → open Roam on Wi-Fi
+Set-NetFirewallRule -DisplayName "Apollo Roam Gating (Wired Active Block TCP)" -Enabled False
+Set-NetFirewallRule -DisplayName "Apollo Roam Gating (Wired Active Block UDP)" -Enabled False
+```
+
+Ports gated: TCP `48184, 48189, 48190, 48210` / UDP `48198-48210` on `Wi-Fi`.
 
 ---
 
-## 3. Moonlight Host Collision Prevention
+## 4. Automatic Failover Sequence
 
-Moonlight identifies streaming hosts using the **`uniqueid`** attribute retrieved from the HTTP `/serverinfo` discovery endpoint.
+### USB-C Cable Plugged In (Dock Event)
 
-### Why Collisions Happen
-If two Sunshine instances share the same `sunshine_state.json` file or use identical GUIDs:
-1. Moonlight receives the discovery broadcast from both ports or IP addresses.
-2. Moonlight recognizes the same UniqueID and assumes it is the same physical computer advertising multiple IPs.
-3. Moonlight merges the entries or overwrites the IP address, causing the user's manual tile to flip uncontrollably between wired and wireless.
+1. `apollo_display_watcher.ps1` link-sensing loop detects `Ethernet 2` → `Up`
+2. Set `Ethernet 2` metric = **2**, `Wi-Fi` metric = **50**
+3. Set route metric = **1** on `192.168.3.0/24`
+4. Enable Roam Gating firewall rules (block `config3` on Wi-Fi)
+5. If `Apollo-iPad Roam` was streaming → force-restart `config3` to immediately drop the wireless virtual head (avoids 15–30 s TCP keepalive timeout)
+6. Moonlight on the Xiaomi Pad auto-connects to `Apollo-iPad Wired` (47989)
 
-### Isolated Machine Identity
-Each instance configured by `apollo-multiscreen-bridge` is provisioned with:
-- An isolated directory (`config/`, `config2/`, `config3/`).
-- A distinct, cryptographically unique GUID in `sunshine_state.json`.
-- A dedicated port offset ($P_1 = 47989, P_2 = 48089, P_3 = 48189$).
+### USB-C Cable Unplugged (Undock Event)
 
-In the client's Moonlight UI, they appear as three separate, dedicated tiles:
-- **`Apollo-iPad Wired`**: Connects directly via 192.168.100.1.
-- **`Apollo-iMac`**: Connects directly via 192.168.200.1.
-- **`Apollo-iPad Roam`**: Connects via Wi-Fi (192.168.1.x) or Tailscale (100.x.y.z).
+1. `apollo_display_watcher.ps1` detects `Ethernet 2` → `NotPresent`
+2. Restore `Wi-Fi` metric = **30**
+3. Disable Roam Gating firewall rules (open `config3` on Wi-Fi)
+4. Force-restart `config` (wired instance) to immediately release the SudoVDA Display 2 head
+5. After `~800ms` restart delay, Display 2 is free for `config3` to claim when the wireless session starts
+6. Moonlight on the Xiaomi Pad auto-connects to `Apollo-iPad Roam` (48189)
 
 ---
 
-## 4. Port Offset Formula
+## 5. Moonlight Host Collision Prevention
 
-Sunshine requires multiple TCP and UDP ports for discovery, WebUI administration, RTSP session negotiation, and low-latency video/audio UDP streams.
+Moonlight identifies streaming hosts using the **`uniqueid`** attribute from `/serverinfo`.
+
+### Isolated Machine Identities
+
+| Instance | UniqueID | Port | Subnet |
+|---|---|---|---|
+| `Apollo-iPad Wired` | `ED614EF5-04D5-4888-BC01-91DF75519DE6` | 47989 | 192.168.3.0/24 |
+| `Apollo-iMac` | `6782C174-29C9-43E8-8254-3926AA4F05A8` | 48089 | 192.168.13.0/24 |
+| `Apollo-iPad Roam` | `90484FCC-567B-4713-980F-BF0EF0B30FF3` | 48189 | 192.168.1.0/24 |
+| `Apollo-Main Mirror` | `E7FC3E15-B35A-4049-914E-9C8DE058B69B` | 48289 | 192.168.1.0/24 |
+
+The Xiaomi Pad 7 Pro sees `Apollo-iPad Wired` and `Apollo-iPad Roam` as **two separate tiles**. Zero PIN re-pairing is required between dock/undock cycles because both instances share the same `sunshine_state.json` paired device list (synced by `run_workstation_bridge.ps1`).
+
+---
+
+## 6. Port Offset Formula
 
 For any base port $P$:
-| Service | Protocol | Formula | Instance 1 (iPad Wired) | Instance 2 (iMac Direct) | Instance 3 (iPad Roam) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **HTTPS WebUI** | TCP | $P - 5$ / $P + 1$ | 47984 / 47990 | 48084 / 48090 | 48184 / 48190 |
-| **HTTP Discovery** | TCP | $P$ | 47989 | 48089 | 48189 |
-| **RTSP Handshake** | TCP | $P + 21$ | 48010 | 48110 | 48210 |
-| **Video Stream** | UDP | $P + 9$ | 47998 | 48098 | 48198 |
-| **Audio Stream** | UDP | $P + 11$ | 48000 | 48100 | 48200 |
-| **Control Packets** | UDP | $P + 10$ | 47999 | 48099 | 48199 |
+
+| Service | Protocol | Formula | iPad Wired | iMac | iPad Roam | Fire TV |
+|---|---|---|---|---|---|---|
+| **HTTPS WebUI** | TCP | $P - 5$ | 47984 | 48084 | 48184 | 48284 |
+| **HTTP Discovery** | TCP | $P$ | 47989 | 48089 | 48189 | 48289 |
+| **WebUI Alt** | TCP | $P + 1$ | 47990 | 48090 | 48190 | 48290 |
+| **RTSP Handshake** | TCP | $P + 21$ | 48010 | 48110 | 48210 | 48310 |
+| **Video Stream** | UDP | $P + 9$ | 47998 | 48098 | 48198 | 48298 |
+| **Audio Stream** | UDP | $P + 11$ | 48000 | 48100 | 48200 | 48300 |
+| **Control Packets** | UDP | $P + 10$ | 47999 | 48099 | 48199 | 48299 |
 
 ---
 
-## 5. Automated Windows Firewall Isolation
+## 7. Automated Windows Firewall Isolation
 
-To prevent the wired profile from broadcasting over the household Wi-Fi network, `bootstrap.ps1` injects Windows Firewall interface-scoped rules:
-- **Instance 1 (Wired Exclusive)**: Ports `47989`, `47990`, `47998-48010` are blocked on the `Wi-Fi` adapter interface. Traffic is only permitted across `Ethernet 2`.
-- **Instance 2 & 3**: Ports are open across all adapters with standard inbound allow policies.
+Provisioned by `setup_firewall.ps1` (run once as Administrator):
+
+| Rule | Ports | Interface | Direction | Action |
+|---|---|---|---|---|
+| `Apollo-iPad Wired Block on Wi-Fi TCP` | 47984,47989,47990,48010 | Wi-Fi | Inbound | **Block** |
+| `Apollo-iPad Wired Block on Wi-Fi UDP` | 47998-48010 | Wi-Fi | Inbound | **Block** |
+| `Apollo-iMac Block on Wi-Fi TCP` | 48084,48089,48090,48110 | Wi-Fi | Inbound | **Block** |
+| `Apollo-iMac Block on Wi-Fi UDP` | 48098-48110 | Wi-Fi | Inbound | **Block** |
+| `Apollo Roam Gating (Wired Active Block TCP)` | 48184,48189,48190,48210 | Wi-Fi | Inbound | **Block (dynamic)** |
+| `Apollo Roam Gating (Wired Active Block UDP)` | 48198-48210 | Wi-Fi | Inbound | **Block (dynamic)** |
+| `Apollo Sunshine Binary Inbound (Any Profile)` | — (binary) | Any | Inbound | **Allow** |
+| `Apollo Sunshine Binary Outbound (Any Profile)` | — (binary) | Any | Outbound | **Allow** |
+
+> [!NOTE]
+> Roam Gating rules are **toggled** (`-Enabled True/False`) by `apollo_display_watcher.ps1` on USB-C link events — they are never removed so the template survives reboots.
+
+---
+
+## 8. Android Client Automation (MacroDroid / Tasker)
+
+Configure the Xiaomi Pad 7 Pro to auto-launch the correct Moonlight host:
+
+### MacroDroid Triggers
+
+| Event | Trigger | Action |
+|---|---|---|
+| USB-C plugged → dock | `USB connected (OTG/Data)` | Launch Intent: `moonlight://192.168.3.1:47989/?app=Desktop` |
+| USB-C unplugged → undock | `USB disconnected` | Launch Intent: `moonlight://192.168.1.102:48189/?app=Desktop` |
+
+### Tasker Profile (alternative)
+
+```
+Profile: USB-C Docked
+  Event: USB connected (type: Ethernet/OTG)
+  Task: Moonlight Wired
+    Action: Send Intent
+      Action: android.intent.action.VIEW
+      Data: moonlight://192.168.3.1:47989/?app=Desktop
+      Package: com.limelight
+
+Profile: USB-C Undocked
+  Event: USB disconnected
+  Task: Moonlight Roam
+    Action: Send Intent
+      Action: android.intent.action.VIEW
+      Data: moonlight://192.168.1.102:48189/?app=Desktop
+      Package: com.limelight
+```
