@@ -1,0 +1,670 @@
+﻿# Apollo Multi-Screen Bridge - Dynamic Display Topology & Auto-Extend Watchdog
+# v2.0 - Per-instance stream state tracking + Link-Aware Sensing (USB-C Ethernet 2 failover)
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Continue"
+
+$logDir      = "C:\ApolloProject"
+$watcherLog  = Join-Path $logDir "display_watcher.log"
+
+# ── Wired-Failover Configuration ───────────────────────────────────────────────
+$WIRED_NIC_ALIAS        = "Ethernet 2"       # USB-C direct-link NIC
+$WIRED_METRIC_ACTIVE    = 2                  # Metric when USB-C docked
+$WIRED_METRIC_INACTIVE  = 999               # Effectively disabled when absent
+$WIFI_METRIC_DOCKED     = 50               # Wi-Fi deprioritised while wired
+$WIFI_METRIC_ROAMING    = 30              # Wi-Fi normal when undocked
+$ROAM_TCP_RULE          = "Apollo Roam Gating (Wired Active Block TCP)"
+$ROAM_UDP_RULE          = "Apollo Roam Gating (Wired Active Block UDP)"
+$WIRED_BLOCK_TCP_RULE   = "Apollo-iPad Wired Block on Wi-Fi TCP"
+$WIRED_BLOCK_UDP_RULE   = "Apollo-iPad Wired Block on Wi-Fi UDP"
+$CONFIG_WIRED_CFG       = "config\sunshine.conf"   # Relative to Apollo dir
+$CONFIG_ROAM_CFG        = "config3\sunshine.conf"
+$SUNSHINE_DIR           = "C:\ApolloProject\Apollo"
+$SUNSHINE_BIN           = "C:\ApolloProject\Apollo\sunshine.exe"
+$LINK_POLL_MS           = 2000             # How often to poll NIC link state
+$LOG_POLL_MS            = 150              # How often to poll sunshine logs
+# ───────────────────────────────────────────────────────────────────────────────
+
+function Log-Watcher([string]$msg) {
+    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] $msg"
+    Write-Host $line -ForegroundColor Cyan
+    try {
+        [System.IO.File]::AppendAllText($watcherLog, "$line`r`n", [System.Text.Encoding]::UTF8)
+    } catch {}
+}
+
+Log-Watcher "=========================================================="
+Log-Watcher "   APOLLO DYNAMIC DISPLAY TOPOLOGY WATCHDOG v2.0 STARTED  "
+Log-Watcher "   Per-instance stream tracking + USB-C Link-Aware Sensing "
+Log-Watcher "=========================================================="
+
+# ── C# CCD/Display Helper ──────────────────────────────────────────────────────
+$helperCode = @"
+using System;
+using System.Threading;
+using System.Runtime.InteropServices;
+
+public class DisplayWatcherHelper {
+    [DllImport("user32.dll")]
+    public static extern int SetDisplayConfig(uint numPathArrayElements, IntPtr pathArray, uint numModeInfoArrayElements, IntPtr modeInfoArray, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll")]
+    public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] DISPLAYCONFIG_PATH_INFO[] pathInfoArray, ref uint numModeInfoArrayElements, [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, IntPtr currentTopologyId);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID { public uint LowPart; public int HighPart; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_PATH_SOURCE_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint statusFlags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_PATH_TARGET_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint outputTechnology; public uint rotation; public uint scaling; public uint refreshRateNumerator; public uint refreshRateDenominator; public uint scanLineOrdering; public bool targetAvailable; public uint statusFlags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_PATH_INFO { public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo; public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo; public uint flags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_MODE_INFO { public uint infoType; public uint id; public LUID adapterId; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 64)] public byte[] modeInfo; }
+
+    const uint SDC_TOPOLOGY_EXTEND  = 0x00000004;
+    const uint SDC_TOPOLOGY_INTERNAL = 0x00000001;
+    const uint SDC_APPLY            = 0x00000080;
+    const uint DESKTOP_ALL          = 0x01FF;
+
+    public static int ApplyExtend() {
+        int result = -1;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+            if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+            if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+        });
+        t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
+        return result;
+    }
+
+    public static int ApplyInternal() {
+        int result = -1;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+            if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+            if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+        });
+        t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
+        return result;
+    }
+
+    public static int CountActiveDisplays() {
+        try {
+            uint pAct = 0, mAct = 0;
+            GetDisplayConfigBufferSizes(0x00000001, out pAct, out mAct);
+            if (pAct == 0) return 1;
+            var paths = new DISPLAYCONFIG_PATH_INFO[pAct];
+            var modes = new DISPLAYCONFIG_MODE_INFO[mAct];
+            int qErr = QueryDisplayConfig(0x00000001, ref pAct, paths, ref mAct, modes, IntPtr.Zero);
+            if (qErr != 0) return 1;
+            int count = 0;
+            for (int i = 0; i < pAct; i++) { if ((paths[i].flags & 1) != 0) count++; }
+            return count > 0 ? count : 1;
+        } catch { return 1; }
+    }
+}
+"@
+
+if (-not ([System.Management.Automation.PSTypeName]'DisplayWatcherHelper').Type) {
+    Add-Type -TypeDefinition $helperCode -ErrorAction SilentlyContinue
+}
+
+# ── Watched log files & per-instance state ─────────────────────────────────────
+$watchedConfigs = @(
+    @{ Name = "Apollo-iPad Wired"; Log = "C:\ApolloProject\Apollo\config\sunshine.log";  LastPos = 0L },
+    @{ Name = "Apollo-iMac";       Log = "C:\ApolloProject\Apollo\config2\sunshine.log"; LastPos = 0L },
+    @{ Name = "Apollo-iPad Roam";  Log = "C:\ApolloProject\Apollo\config3\sunshine.log"; LastPos = 0L }
+)
+
+# Per-instance streaming state: $true = client actively streaming
+$streaming = @{
+    "Apollo-iPad Wired" = $false
+    "Apollo-iMac"       = $false
+    "Apollo-iPad Roam"  = $false
+}
+
+# Initialise read offsets to current EOF so we don't re-process old entries
+foreach ($wc in $watchedConfigs) {
+    if (Test-Path $wc.Log) {
+        $wc.LastPos = (Get-Item $wc.Log).Length
+        Log-Watcher "Initialized $($wc.Name) log offset at $($wc.LastPos) bytes."
+    }
+}
+
+# ── Log-reader helper ──────────────────────────────────────────────────────────
+function Read-NewLogLines([hashtable]$wc) {
+    $file = $wc.Log
+    if (-not (Test-Path $file)) { return @() }
+    $fi = Get-Item $file
+    if ($fi.Length -le $wc.LastPos) {
+        if ($fi.Length -lt $wc.LastPos) { $wc.LastPos = 0L }  # log rotated
+        return @()
+    }
+    $lines = @()
+    try {
+        $fs = [System.IO.FileStream]::new($file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $fs.Seek($wc.LastPos, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $reader = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8)
+            while (-not $reader.EndOfStream) { $lines += $reader.ReadLine() }
+            $wc.LastPos = $fs.Position
+        } finally { $fs.Close() }
+    } catch {}
+    return $lines
+}
+
+# ── SudoVDA probe helper (inline C# — reuses type if already loaded) ───────────
+# On this Optimus machine the RTX 5080 is headless when DISPLAY1 is iGPU-only.
+# Spawning sunshine.exe without an active NVENC-capable virtual head causes
+# 'active_encoder = NULL' and a 0xC0000005 crash on stream start.
+# We must hold a temporary SudoVDA head open while sunshine initialises,
+# then release it once NVENC probe succeeds (same pattern as run_workstation_bridge.ps1).
+$probeHelperCode = @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.Threading;
+
+public class WatcherProbeHelper {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern SafeFileHandle CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode, byte[] lpInBuffer, uint nInBufferSize, byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+    [DllImport("user32.dll")] public static extern int SetDisplayConfig(uint n, IntPtr p, uint m, IntPtr q, uint f);
+    [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenDesktop(string d, uint f, bool i, uint a);
+    [DllImport("user32.dll", SetLastError=true)] public static extern bool SetThreadDesktop(IntPtr h);
+    [DllImport("user32.dll", SetLastError=true)] public static extern bool CloseDesktop(IntPtr h);
+    [DllImport("dxgi.dll")] public static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    public struct DXGI_ADAPTER_DESC1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst=128)] public string Description;
+        public uint VendorId, DeviceId, SubSysId, Revision;
+        public UIntPtr DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory;
+        public long AdapterLuid; public uint Flags;
+    }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int EnumAdapters1Delegate(IntPtr p, uint i, out IntPtr a);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int GetDesc1Delegate(IntPtr p, ref DXGI_ADAPTER_DESC1 d);
+    const uint SDC_EXTEND = 0x00000084, SDC_INTERNAL = 0x00000081, DESKTOP_ALL = 0x01FF;
+    public static SafeFileHandle ActiveHandle = null;
+    public static byte[] LastHandle = new byte[8];
+    public static bool IsActive = false;
+    public static long GetNvidiaLuid() {
+        try {
+            Guid g = new Guid("770aae78-f26f-4dba-a829-253c83d1b387"); IntPtr pF;
+            if (CreateDXGIFactory1(ref g, out pF) != 0) return 0;
+            IntPtr vt = Marshal.ReadIntPtr(pF);
+            var en = (EnumAdapters1Delegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, 12*IntPtr.Size), typeof(EnumAdapters1Delegate));
+            long luid=0; uint i=0; IntPtr pA;
+            while(en(pF,i,out pA)==0){
+                IntPtr av=Marshal.ReadIntPtr(pA);
+                var gd=(GetDesc1Delegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(av,10*IntPtr.Size),typeof(GetDesc1Delegate));
+                DXGI_ADAPTER_DESC1 d=new DXGI_ADAPTER_DESC1(); gd(pA,ref d);
+                if(d.Description.Contains("NVIDIA")&&(d.Flags&2)==0) luid=d.AdapterLuid;
+                Marshal.Release(pA); i++;
+            }
+            Marshal.Release(pF); return luid;
+        } catch { return 0; }
+    }
+    public static bool AddProbeHead(int w, int h, int hz) {
+        try {
+            long luid=GetNvidiaLuid(); if(luid==0) return false;
+            string dev=@"\\?\root#display#0000#{e5bcc234-1e0c-418a-a0d4-ef8b7501414d}";
+            ActiveHandle=CreateFile(dev,0xC0000000,3,IntPtr.Zero,3,0,IntPtr.Zero);
+            if(ActiveHandle.IsInvalid) return false;
+            byte[] lb=BitConverter.GetBytes(luid); uint br=0;
+            DeviceIoControl(ActiveHandle,0x222008,lb,(uint)lb.Length,null,0,out br,IntPtr.Zero);
+            byte[] inB=new byte[56];
+            BitConverter.GetBytes(w).CopyTo(inB,0); BitConverter.GetBytes(h).CopyTo(inB,4);
+            BitConverter.GetBytes(hz).CopyTo(inB,8); BitConverter.GetBytes(luid).CopyTo(inB,12);
+            byte[] outB=new byte[12];
+            bool ok=DeviceIoControl(ActiveHandle,0x222000,inB,(uint)inB.Length,outB,(uint)outB.Length,out br,IntPtr.Zero);
+            if(ok){ Array.Copy(outB,4,LastHandle,0,8); IsActive=true;
+                Thread.Sleep(600);
+                Thread t=new Thread(()=>{ IntPtr h2=OpenDesktop("Default",0,false,DESKTOP_ALL); if(h2!=IntPtr.Zero) SetThreadDesktop(h2); SetDisplayConfig(0,IntPtr.Zero,0,IntPtr.Zero,SDC_EXTEND); if(h2!=IntPtr.Zero) CloseDesktop(h2); });
+                t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
+            }
+            return ok;
+        } catch { return false; }
+    }
+    public static bool RemoveProbeHead() {
+        try {
+            if(!IsActive||ActiveHandle==null||ActiveHandle.IsInvalid) return true;
+            uint br=0; byte[] dummy=new byte[8];
+            bool ok=DeviceIoControl(ActiveHandle,0x22200C,LastHandle,8,dummy,8,out br,IntPtr.Zero);
+            ActiveHandle.Close(); ActiveHandle=null; IsActive=false; return ok;
+        } catch { return false; }
+    }
+}
+"@
+if (-not ([System.Management.Automation.PSTypeName]'WatcherProbeHelper').Type) {
+    Add-Type -TypeDefinition $probeHelperCode -ErrorAction SilentlyContinue
+}
+
+# ── Restart a Sunshine instance safely with SudoVDA probe (NVENC-safe on Optimus) ─
+# SAFETY PROTOCOL for headless RTX 5080 (Optimus machine):
+#   1. Try graceful stream termination via /api/stop (Apollo REST, no-op if no stream)
+#   2. Kill the process
+#   3. Attach WatcherProbeHelper SudoVDA probe head BEFORE respawning sunshine.exe
+#      so NVENC encoder probe runs with an active virtual head on the RTX 5080
+#   4. Wait for 'Found H.264 encoder: h264_nvenc' in the log (up to 30s)
+#   5. Release probe head — sunshine keeps its encoder reference
+function Restart-SunshineInstance([string]$confRel, [int]$webUiPort = 0) {
+    Log-Watcher "  [RESTART] Beginning NVENC-safe restart of $confRel (WebUI: $webUiPort)"
+
+    # Step 1 — Try graceful stream close via REST (best-effort, ignore failures)
+    # Apollo uses session-cookie auth for /api/* so this is opportunistic only
+    if ($webUiPort -gt 0) {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+            $authHdr = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("sunshine:3764"))
+            $req = [System.Net.HttpWebRequest]::Create("https://127.0.0.1:$webUiPort/api/terminate-session")
+            $req.Method = "POST"; $req.Headers["Authorization"] = $authHdr; $req.Timeout = 2000
+            $req.ContentLength = 0
+            $resp = $req.GetResponse()
+            Log-Watcher "  [REST] Graceful session termination: $([int]$resp.StatusCode)"
+            Start-Sleep -Milliseconds 500
+        } catch { <# Expected — session-cookie auth required; proceed to kill #> }
+    }
+
+    # Step 2 — Kill the matching sunshine.exe process
+    Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            $cmd = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" -ErrorAction SilentlyContinue).CommandLine
+            if ($cmd -and $cmd -like "*$confRel*") {
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                Log-Watcher "  [KILL] Stopped PID $($_.Id) ($confRel)"
+            }
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 800
+
+    # Step 3 to 5 — Attach SudoVDA probe head if needed, spawn, poll, and GUARANTEE removal via try/finally
+    $otherRtxHeadActive = $false
+    try {
+        $displays = Get-WmiObject -Namespace root\wmi -Class WmiMonitorBasicDisplayParams -ErrorAction SilentlyContinue
+        if ($displays -and $displays.Count -gt 1) { $otherRtxHeadActive = $true }
+    } catch {}
+
+    $probeAttached = $false
+    try {
+        if (-not $otherRtxHeadActive) {
+            Log-Watcher "  [PROBE] No active RTX head detected — attaching SudoVDA probe head (2400x1600@120Hz) to prime NVENC..."
+            try {
+                $probeAttached = [WatcherProbeHelper]::AddProbeHead(2400, 1600, 120)
+                if ($probeAttached) {
+                    Log-Watcher "  [PROBE] SudoVDA probe head active. Desktop extended to RTX 5080."
+                } else {
+                    Log-Watcher "  [PROBE-WARN] Could not attach probe head."
+                }
+            } catch {
+                Log-Watcher "  [PROBE-ERR] $_"
+            }
+        } else {
+            Log-Watcher "  [PROBE] Other RTX virtual head active — skipping probe (NVENC context already available)."
+        }
+
+        # Step 4 — Spawn the new instance (SW_HIDE, High priority)
+        $logFile = Join-Path $SUNSHINE_DIR ($confRel -replace 'sunshine\.conf$','sunshine.log')
+        $newLogPos = 0L
+        if (Test-Path $logFile) { $newLogPos = (Get-Item $logFile).Length }
+        $spawnTime = Get-Date
+
+        $cmdLine = "`"$SUNSHINE_BIN`" `"$confRel`""
+        $newPid = 0
+        try {
+            $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+            $result  = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine               = $cmdLine
+                CurrentDirectory          = $SUNSHINE_DIR
+                ProcessStartupInformation = $startup
+            }
+            if ($result.ReturnValue -eq 0) {
+                $newPid = $result.ProcessId
+                Log-Watcher "  [SPAWN] $confRel started (PID: $newPid, SW_HIDE)"
+                try {
+                    $pObj = Get-Process -Id $newPid -ErrorAction SilentlyContinue
+                    if ($pObj) { $pObj.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High }
+                } catch {}
+            } else {
+                Log-Watcher "  [ERROR] Win32_Process.Create returned code $($result.ReturnValue) for $confRel"
+            }
+        } catch {
+            Log-Watcher "  [ERROR] Exception spawning $confRel : $_"
+        }
+
+        # Step 5 — Wait for NVENC encoder probe to complete (strict 10-second timeout)
+        if ($probeAttached -and $newPid -gt 0) {
+            Log-Watcher "  [PROBE] Waiting for h264_nvenc/hevc_nvenc confirmation in log (strict 10s timeout)..."
+            $deadline = (Get-Date).AddSeconds(10)
+            $nvencReady = $false
+            while ((Get-Date) -lt $deadline -and -not $nvencReady) {
+                Start-Sleep -Milliseconds 250
+                if (Test-Path $logFile) {
+                    try {
+                        $fs = [System.IO.FileStream]::new($logFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                        $fs.Seek($newLogPos, [System.IO.SeekOrigin]::Begin) | Out-Null
+                        $rdr = [System.IO.StreamReader]::new($fs, [System.Text.Encoding]::UTF8)
+                        $newContent = $rdr.ReadToEnd()
+                        $fs.Close()
+                        if ($newContent -match "Found H\.264 encoder:\s*h264_nvenc" -and $newContent -match "Found HEVC encoder:\s*hevc_nvenc") {
+                            $nvencReady = $true
+                        }
+                    } catch {}
+                }
+            }
+            if ($nvencReady) {
+                Log-Watcher "  [PROBE] NVENC confirmed (h264_nvenc + hevc_nvenc)."
+            } else {
+                Log-Watcher "  [PROBE-WARN] NVENC log confirmation timed out after 10s."
+            }
+        }
+    } finally {
+        if ($probeAttached) {
+            try {
+                $remOk = [WatcherProbeHelper]::RemoveProbeHead()
+                Log-Watcher "  [PROBE] SudoVDA probe head removed in finally block (ok=$remOk)."
+            } catch {
+                Log-Watcher "  [PROBE-ERR] Error removing probe head in finally: $_"
+            }
+        }
+    }
+
+    Log-Watcher "  [RESTART] Complete for $confRel (PID: $newPid)"
+}
+
+# ── Ensure Roam Gating firewall rules exist (create if missing, then toggle) ───
+function Ensure-RoamGatingRules {
+    # These block rules are provisioned once by setup_firewall.ps1.
+    # If they don't exist (e.g. fresh machine, rules were accidentally deleted),
+    # create them here before attempting Set-NetFirewallRule -Enabled.
+    $tcpRule = Get-NetFirewallRule -DisplayName $ROAM_TCP_RULE -ErrorAction SilentlyContinue
+    if (-not $tcpRule) {
+        Log-Watcher "  [FIREWALL] Roam TCP gating rule missing — creating it..."
+        try {
+            New-NetFirewallRule -DisplayName $ROAM_TCP_RULE -Direction Inbound -Action Block -Protocol TCP `
+                -LocalPort @("48184","48189","48190","48210") -InterfaceAlias "Wi-Fi" `
+                -Profile Any -Enabled False `
+                -Description "Dynamic Roam Gating: Blocks Roam TCP on Wi-Fi when USB-C is docked" `
+                -ErrorAction Stop | Out-Null
+            Log-Watcher "  [FIREWALL] Roam TCP rule created (Enabled=False standby)."
+        } catch { Log-Watcher "  [FIREWALL-ERR] Could not create Roam TCP rule: $_ (need elevated session)" }
+    }
+    $udpRule = Get-NetFirewallRule -DisplayName $ROAM_UDP_RULE -ErrorAction SilentlyContinue
+    if (-not $udpRule) {
+        Log-Watcher "  [FIREWALL] Roam UDP gating rule missing — creating it..."
+        try {
+            New-NetFirewallRule -DisplayName $ROAM_UDP_RULE -Direction Inbound -Action Block -Protocol UDP `
+                -LocalPort @("48198-48210") -InterfaceAlias "Wi-Fi" `
+                -Profile Any -Enabled False `
+                -Description "Dynamic Roam Gating: Blocks Roam UDP on Wi-Fi when USB-C is docked" `
+                -ErrorAction Stop | Out-Null
+            Log-Watcher "  [FIREWALL] Roam UDP rule created (Enabled=False standby)."
+        } catch { Log-Watcher "  [FIREWALL-ERR] Could not create Roam UDP rule: $_ (need elevated session)" }
+    }
+}
+
+# ── Roam Gating helpers (Enable/Disable existing rules — do NOT remove them) ───
+function Enable-RoamGating {
+    Ensure-RoamGatingRules
+    try {
+        Set-NetFirewallRule -DisplayName $ROAM_TCP_RULE -Enabled True -ErrorAction Stop
+        Set-NetFirewallRule -DisplayName $ROAM_UDP_RULE -Enabled True -ErrorAction Stop
+        Log-Watcher "  [FIREWALL] Roam Gating ENABLED (Wired is docked — Roam Wi-Fi blocked)"
+    } catch {
+        # Fallback to elevated Scheduled Task helper
+        try {
+            [System.IO.File]::WriteAllText("C:\ApolloProject\firewall_desired_state.txt", "WiredActive", [System.Text.UTF8Encoding]::new($false))
+            $null = & schtasks.exe /run /tn "ApolloFirewallHelper" 2>&1
+            Log-Watcher "  [FIREWALL] Roam Gating ENABLED via ApolloFirewallHelper"
+        } catch { Log-Watcher "  [FIREWALL-ERR] Enable-RoamGating: $_" }
+    }
+}
+
+function Disable-RoamGating {
+    Ensure-RoamGatingRules
+    try {
+        Set-NetFirewallRule -DisplayName $ROAM_TCP_RULE -Enabled False -ErrorAction Stop
+        Set-NetFirewallRule -DisplayName $ROAM_UDP_RULE -Enabled False -ErrorAction Stop
+        Log-Watcher "  [FIREWALL] Roam Gating DISABLED (Wired unplugged — Wi-Fi roaming open)"
+    } catch {
+        # Fallback to elevated Scheduled Task helper
+        try {
+            [System.IO.File]::WriteAllText("C:\ApolloProject\firewall_desired_state.txt", "WiredInactive", [System.Text.UTF8Encoding]::new($false))
+            $null = & schtasks.exe /run /tn "ApolloFirewallHelper" 2>&1
+            Log-Watcher "  [FIREWALL] Roam Gating DISABLED via ApolloFirewallHelper"
+        } catch { Log-Watcher "  [FIREWALL-ERR] Disable-RoamGating: $_" }
+    }
+}
+
+# ── Wired Wi-Fi Block helper (Locked to Enabled = True) ────────────────────────
+# Apollo-iPad Wired Block on Wi-Fi (TCP & UDP) MUST ALWAYS STAY Enabled = True!
+# Artemis must NEVER discover or reach config (47989/47984) via Wi-Fi (192.168.1.102).
+# It must ONLY connect via the direct USB-C Ethernet wire (192.168.3.1).
+function Ensure-WiredWifiBlockActive {
+    try {
+        Set-NetFirewallRule -DisplayName $WIRED_BLOCK_TCP_RULE -Enabled True -ErrorAction Stop
+        Set-NetFirewallRule -DisplayName $WIRED_BLOCK_UDP_RULE -Enabled True -ErrorAction Stop
+    } catch {
+        try {
+            [System.IO.File]::WriteAllText("C:\ApolloProject\firewall_desired_state.txt", "WiredActive", [System.Text.UTF8Encoding]::new($false))
+            $null = & schtasks.exe /run /tn "ApolloFirewallHelper" 2>&1
+        } catch {}
+    }
+}
+
+# ── Handle USB-C link transition: Up → wired active ───────────────────────────
+function Handle-WiredPlugIn {
+    Log-Watcher "[LINK] USB-C Ethernet 2 DOCKED → Enforcing wired priority"
+
+    # 1. Metric enforcement
+    try { Set-NetIPInterface -InterfaceAlias $WIRED_NIC_ALIAS -InterfaceMetric $WIRED_METRIC_ACTIVE  -ErrorAction SilentlyContinue } catch {}
+    try { Set-NetIPInterface -InterfaceAlias "Wi-Fi"           -InterfaceMetric $WIFI_METRIC_DOCKED   -ErrorAction SilentlyContinue } catch {}
+
+    # 2. Route metric 1 on the direct-link subnet
+    try {
+        $ipObj = Get-NetIPAddress -InterfaceAlias $WIRED_NIC_ALIAS -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                 Where-Object { $_.IPAddress -notlike "169.254.*" } | Select-Object -First 1
+        if ($ipObj) {
+            $prefix = "$($ipObj.IPAddress.Substring(0, $ipObj.IPAddress.LastIndexOf('.'))).0/$($ipObj.PrefixLength)"
+            Set-NetRoute -DestinationPrefix $prefix -InterfaceAlias $WIRED_NIC_ALIAS -RouteMetric 1 -ErrorAction SilentlyContinue
+            Log-Watcher "  [ROUTE] RouteMetric=1 on $prefix via $WIRED_NIC_ALIAS"
+        }
+    } catch {}
+
+    # 3. Gate Roam instance on Wi-Fi (Wired Wi-Fi block is locked True)
+    Enable-RoamGating
+    Ensure-WiredWifiBlockActive
+
+    # 4. If Roam is currently streaming, force-restart it so the virtual head drops immediately
+    if ($streaming["Apollo-iPad Roam"]) {
+        Log-Watcher "  [ACTION] Roam was streaming — restarting config3 to drop wireless virtual head"
+        $streaming["Apollo-iPad Roam"] = $false
+        Restart-SunshineInstance $CONFIG_ROAM_CFG -webUiPort 48190
+    }
+}
+
+# ── Handle USB-C link transition: Down/NotPresent → wired removed ─────────────
+function Handle-WiredUnplug {
+    Log-Watcher "[LINK] USB-C Ethernet 2 REMOVED → Releasing wireless roam"
+
+    # 1. Restore Wi-Fi metric
+    try { Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric $WIFI_METRIC_ROAMING -ErrorAction SilentlyContinue } catch {}
+
+    # 2. Release Roam Gating so wireless roam port becomes reachable on Wi-Fi
+    # Note: Wired Wi-Fi Block stays permanently Enabled = True
+    Disable-RoamGating
+
+    # 3. Force-restart config (wired) to immediately release SudoVDA virtual head
+    #    instead of waiting for TCP keepalive timeout (15–30 s)
+    if ($streaming["Apollo-iPad Wired"]) {
+        Log-Watcher "  [ACTION] Wired instance was streaming — restarting config to release Display 2"
+        $streaming["Apollo-iPad Wired"] = $false
+        Restart-SunshineInstance $CONFIG_WIRED_CFG -webUiPort 47990
+    } else {
+        # Restart anyway to flush any orphaned SudoVDA head from abrupt unplug
+        Log-Watcher "  [ACTION] Restarting config instance to flush any orphaned SudoVDA head"
+        Restart-SunshineInstance $CONFIG_WIRED_CFG -webUiPort 47990
+    }
+}
+
+# ── Link state & Peer Reachability check ───────────────────────────────────────
+# Dual-Condition Link Sensing:
+# 1. Physical/virtual NIC must report Status = "Up"
+# 2. Peer tablet on the wired direct link (192.168.3.x) must respond to an ARP/ICMP probe
+#    This guarantees Apollo Roam is NEVER gated off Wi-Fi if the wired path to the tablet isn't live!
+function Test-WiredPeerReachable {
+    try {
+        # Check active ARP neighbor table first (fastest, 0 latency)
+        $neighbor = Get-NetNeighbor -InterfaceAlias $WIRED_NIC_ALIAS -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                    Where-Object { 
+                        $_.State -in @("Reachable", "Stale") -and 
+                        $_.IPAddress -notlike "224.*" -and 
+                        $_.IPAddress -notlike "239.*" -and 
+                        $_.IPAddress -ne "192.168.3.255" -and 
+                        $_.LinkLayerAddress -ne "00-00-00-00-00-00" -and
+                        $_.LinkLayerAddress -ne ""
+                    }
+        if ($neighbor) { return $true }
+
+        # Fast ICMP probe to common static/DHCP tablet IPs on 192.168.3.0/24 (timeout 150ms)
+        $ping = New-Object System.Net.NetworkInformation.Ping
+        foreach ($targetIp in @("192.168.3.2", "192.168.3.3", "192.168.3.100")) {
+            try {
+                $reply = $ping.Send($targetIp, 150)
+                if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                    return $true
+                }
+            } catch {}
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Get-WiredLinkState {
+    $nic = Get-NetAdapter -InterfaceAlias $WIRED_NIC_ALIAS -ErrorAction SilentlyContinue
+    if (-not $nic -or $nic.Status -ne "Up") { return "Down" }
+
+    # Both conditions required: NIC is Up AND peer tablet is reachable on 192.168.3.x
+    $peerLive = Test-WiredPeerReachable
+    if ($peerLive) {
+        return "Up"
+    } else {
+        return "CarrierUpNoPeer"
+    }
+}
+
+$lastLinkState  = Get-WiredLinkState   # Initialize from LIVE state to avoid false "" → "Up" transition on startup
+$linkTickCount  = 0
+$LOG_TICKS_PER_LINK_POLL = [int]($LINK_POLL_MS / $LOG_POLL_MS)  # ~13
+
+Log-Watcher "Entering event monitor loop (log poll: ${LOG_POLL_MS}ms, link poll: ${LINK_POLL_MS}ms)..."
+
+# Ensure Roam Gating firewall rule templates exist before first toggle
+Ensure-RoamGatingRules
+
+# Sync firewall rules to match LIVE wired state at startup
+# Apollo-iPad Wired Block on Wi-Fi stays permanently locked to Enabled = True
+Ensure-WiredWifiBlockActive
+Log-Watcher "[STARTUP] Initial wired link state: $lastLinkState"
+if ($lastLinkState -eq "Up") {
+    Log-Watcher "[STARTUP] Wired peer live at boot — enabling Roam Gating (Wi-Fi roaming blocked)"
+    Enable-RoamGating
+} else {
+    Log-Watcher "[STARTUP] No wired peer — disabling Roam Gating (Wi-Fi roaming open)"
+    Disable-RoamGating
+}
+
+# ── Main Loop ──────────────────────────────────────────────────────────────────
+while ($true) {
+    Start-Sleep -Milliseconds $LOG_POLL_MS
+
+    # Guard: ensure at least one Sunshine is running
+    $sunshineProcs = Get-Process -Name "sunshine" -ErrorAction SilentlyContinue
+    if (-not $sunshineProcs) {
+        Log-Watcher "No Sunshine processes detected. Exiting watcher."
+        break
+    }
+
+    # ── Log scanning: per-instance stream state ──────────────────────────────
+    foreach ($wc in $watchedConfigs) {
+        $lines = Read-NewLogLines $wc
+        foreach ($line in $lines) {
+
+            # CLIENT CONNECTED → trigger SDC_TOPOLOGY_EXTEND
+            if ($line -match "Display mode for client") {
+                if (-not $streaming[$wc.Name]) {
+                    Log-Watcher "[$($wc.Name)] Client connected → Triggering SDC_TOPOLOGY_EXTEND..."
+                    Start-Sleep -Milliseconds 150
+                    $extRes = [DisplayWatcherHelper]::ApplyExtend()
+                    Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
+                }
+                $streaming[$wc.Name] = $true
+            }
+
+            # CLIENT DISCONNECTED → update per-instance state
+            if ($line -match "Virtual [Dd]isplay removed successfully|Stopping stream") {
+                Log-Watcher "[$($wc.Name)] Stream session ended."
+                $streaming[$wc.Name] = $false
+
+                # Only collapse to internal if ALL instances are idle
+                Start-Sleep -Milliseconds 1200
+                $anyStillStreaming = $streaming.Values -contains $true
+                if (-not $anyStillStreaming) {
+                    $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
+                    Log-Watcher "No active streaming clients remaining (active displays: $curActive) → Collapsing to internal."
+                    $intRes = [DisplayWatcherHelper]::ApplyInternal()
+                    Log-Watcher "ApplyInternal returned: $intRes"
+                } else {
+                    $activeNames = ($streaming.GetEnumerator() | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Key }) -join ", "
+                    Log-Watcher "[$($wc.Name)] Disconnected but other instance(s) still streaming ($activeNames) — NOT collapsing display."
+                }
+            }
+        }
+    }
+
+    # ── Link-Aware Sensing: poll USB-C NIC state every $LINK_POLL_MS ms ──────
+    $linkTickCount++
+    if ($linkTickCount -ge $LOG_TICKS_PER_LINK_POLL) {
+        $linkTickCount = 0
+        $currentLinkState = Get-WiredLinkState
+
+        if ($currentLinkState -ne $lastLinkState) {
+            Log-Watcher "[LINK] Ethernet 2 state changed: '$lastLinkState' → '$currentLinkState'"
+
+            if ($currentLinkState -eq "Up") {
+                Handle-WiredPlugIn
+            } elseif ($lastLinkState -eq "Up") {
+                # Transition away from Up = cable pulled or NIC disappeared
+                Handle-WiredUnplug
+            }
+
+            $lastLinkState = $currentLinkState
+        }
+    }
+}

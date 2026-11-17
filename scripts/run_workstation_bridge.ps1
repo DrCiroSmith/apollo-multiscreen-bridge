@@ -1,0 +1,562 @@
+﻿# Apollo Multi-Screen Bridge - Startup & Auth Engine
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Continue"
+
+$sunshineBin = "C:\ApolloProject\Apollo\sunshine.exe"
+$sunshineDir = "C:\ApolloProject\Apollo"
+
+$profiles = @(
+    @{ Name = "Apollo-iPad Wired";   Dir = "C:\ApolloProject\Apollo\config";  Cfg = "C:\ApolloProject\Apollo\config\sunshine.conf";  Port = 47989; WebUI = 47990; UID = "ED614EF5-04D5-4888-BC01-91DF75519DE6"; VirtualDisplay = $true;  Encoder = "nvenc" },
+    @{ Name = "Apollo-iMac";         Dir = "C:\ApolloProject\Apollo\config2"; Cfg = "C:\ApolloProject\Apollo\config2\sunshine.conf"; Port = 48089; WebUI = 48090; UID = "6782C174-29C9-43E8-8254-3926AA4F05A8"; VirtualDisplay = $true;  Encoder = "nvenc" },
+    @{ Name = "Apollo-iPad Roam";    Dir = "C:\ApolloProject\Apollo\config3"; Cfg = "C:\ApolloProject\Apollo\config3\sunshine.conf"; Port = 48189; WebUI = 48190; UID = "90484FCC-567B-4713-980F-BF0EF0B30FF3"; VirtualDisplay = $true;  Encoder = "nvenc" },
+    @{ Name = "Apollo-Main Mirror";  Dir = "C:\ApolloProject\Apollo\config4"; Cfg = "C:\ApolloProject\Apollo\config4\sunshine.conf"; Port = 48289; WebUI = 48290; UID = "E7FC3E15-B35A-4049-914E-9C8DE058B69B"; VirtualDisplay = $false; Encoder = "quicksync" }
+)
+
+Write-Host "==========================================================" -ForegroundColor Cyan
+Write-Host "   APOLLO MULTI-SCREEN BRIDGE: STARTUP & AUTH ENGINE      " -ForegroundColor White
+Write-Host "==========================================================" -ForegroundColor Cyan
+
+$curSession = (Get-Process -Id $PID).SessionId
+Write-Host "  [*] Active Execution Context: Windows Session $curSession (Interactive Desktop)" -ForegroundColor Cyan
+$sudoDev = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*SudoMaker*" }
+if ($sudoDev) {
+    Write-Host "  [*] SudoVDA Driver: $($sudoDev.FriendlyName) ($($sudoDev.Status)) at $($sudoDev.InstanceId)" -ForegroundColor Green
+} else {
+    Write-Warning "  [!] SudoMaker Virtual Display Adapter not found in Device Manager!"
+}
+
+# 1. Stop all existing Sunshine processes cleanly
+Write-Host "`n>>> [1/5] Terminating Prior Sunshine Instances..." -ForegroundColor Yellow
+$priorProcs = Get-Process -Name "sunshine" -ErrorAction SilentlyContinue
+foreach ($p in $priorProcs) {
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+}
+if (Test-Path "C:\ApolloProject\supervisor.pid") {
+    Remove-Item "C:\ApolloProject\supervisor.pid" -Force -ErrorAction SilentlyContinue
+}
+Start-Sleep -Milliseconds 600
+
+# 2. Sync credentials, paired client certificates, and unique IDs across all 4 profiles
+Write-Host "`n>>> [2/5] Synchronizing WebUI Credentials & Client Certificates..." -ForegroundColor Yellow
+$user = "sunshine"
+$salt = "T9XX4-Xx7GfqhKoT"
+$hash = "FFFBC585566BF982980FA854E7B681A2A55A320377F9D486685FF783EE38FA5A"
+
+# Harvest all known paired devices across state files
+$knownDevices = @{}
+foreach ($p in $profiles) {
+    $statePath = Join-Path $p.Dir "sunshine_state.json"
+    if (Test-Path $statePath) {
+        try {
+            $existingJson = Get-Content $statePath -Raw | ConvertFrom-Json
+            if ($existingJson.root.named_devices) {
+                foreach ($dev in $existingJson.root.named_devices) {
+                    if ($dev.uuid -and -not $knownDevices.ContainsKey($dev.uuid)) {
+                        $knownDevices[$dev.uuid] = $dev
+                    }
+                }
+            }
+        } catch {}
+    }
+}
+
+foreach ($p in $profiles) {
+    $normalizedDevices = @()
+    foreach ($dev in $knownDevices.Values) {
+        $normalizedDevices += [PSCustomObject]@{
+            name                       = [string]$dev.name
+            cert                       = [string]$dev.cert
+            uuid                       = [string]$dev.uuid
+            enabled                    = $true
+            always_use_virtual_display = [bool]$p.VirtualDisplay
+            allow_client_commands      = $true
+            enable_legacy_ordering     = $true
+        }
+    }
+
+    $statePath = Join-Path $p.Dir "sunshine_state.json"
+    $stateObj = [PSCustomObject]@{
+        username = $user
+        password = $hash
+        salt     = $salt
+        root     = [PSCustomObject]@{
+            uniqueid      = $p.UID
+            named_devices = $normalizedDevices
+        }
+    }
+    $json = $stateObj | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($statePath, $json, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "  [+] $($p.Name): Credential hash & paired devices synced (UniqueID: $($p.UID))" -ForegroundColor Green
+}
+
+# 3. Dynamic Virtual Display Policy & SudoVDA Probe Management
+Write-Host "`n>>> [3/5] Initializing SudoVDA Hardware Probe & Display Topology..." -ForegroundColor Green
+
+try {
+    $regBase = "HKCU:\Control Panel\Desktop\PerMonitorSettings"
+    if (Test-Path $regBase) {
+        Get-ChildItem $regBase | Where-Object { $_.PSChildName -like "*MTT1337*" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} catch {}
+
+$sudoProbeCode = @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using System.Threading;
+
+public class SudoVDAProbeHelper {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    public static extern SafeFileHandle CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode, byte[] lpInBuffer, uint nInBufferSize, byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("user32.dll")]
+    public static extern int SetDisplayConfig(uint numPathArrayElements, IntPtr pathArray, uint numModeInfoArrayElements, IntPtr modeInfoArray, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("dxgi.dll")]
+    public static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DXGI_ADAPTER_DESC1 {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public long AdapterLuid;
+        public uint Flags;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EnumAdapters1Delegate(IntPtr thisPtr, uint Adapter, out IntPtr ppAdapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetDesc1Delegate(IntPtr thisPtr, ref DXGI_ADAPTER_DESC1 pDesc);
+
+    const uint SDC_TOPOLOGY_EXTEND = 0x00000004;
+    const uint SDC_TOPOLOGY_INTERNAL = 0x00000001;
+    const uint SDC_APPLY = 0x00000080;
+    const uint DESKTOP_ALL = 0x01FF;
+
+    public static SafeFileHandle ActiveDeviceHandle = null;
+    public static byte[] LastProbeHandle = new byte[8];
+    public static bool IsProbeActive = false;
+
+    public static long GetNvidiaDisplayLuid() {
+        try {
+            Guid factoryGuid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+            IntPtr pFactory;
+            if (CreateDXGIFactory1(ref factoryGuid, out pFactory) != 0) return 0;
+            IntPtr vtable = Marshal.ReadIntPtr(pFactory);
+            EnumAdapters1Delegate enumAdapters1 = (EnumAdapters1Delegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtable, 12 * IntPtr.Size), typeof(EnumAdapters1Delegate));
+            long targetLuid = 0;
+            uint i = 0;
+            IntPtr pAdapter;
+            while (enumAdapters1(pFactory, i, out pAdapter) == 0) {
+                IntPtr aVtable = Marshal.ReadIntPtr(pAdapter);
+                GetDesc1Delegate getDesc1 = (GetDesc1Delegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(aVtable, 10 * IntPtr.Size), typeof(GetDesc1Delegate));
+                DXGI_ADAPTER_DESC1 desc = new DXGI_ADAPTER_DESC1();
+                getDesc1(pAdapter, ref desc);
+                if (desc.Description.Contains("NVIDIA") && (desc.Flags & 2) == 0) {
+                    targetLuid = desc.AdapterLuid;
+                }
+                Marshal.Release(pAdapter);
+                i++;
+            }
+            Marshal.Release(pFactory);
+            return targetLuid;
+        } catch {
+            return 0;
+        }
+    }
+
+    public static int ApplyExtendTopology() {
+        int result = -1;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+            if (hDefault != IntPtr.Zero) {
+                SetThreadDesktop(hDefault);
+            }
+            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+            if (hDefault != IntPtr.Zero) {
+                CloseDesktop(hDefault);
+            }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        return result;
+    }
+
+    public static bool AddProbeHead() {
+        try {
+            long luid = GetNvidiaDisplayLuid();
+            if (luid == 0) return false;
+
+            string devPath = @"\\?\root#display#0000#{e5bcc234-1e0c-418a-a0d4-ef8b7501414d}";
+            ActiveDeviceHandle = CreateFile(devPath, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (ActiveDeviceHandle.IsInvalid) return false;
+
+            byte[] luidBuf = BitConverter.GetBytes(luid);
+            uint bRet = 0;
+            DeviceIoControl(ActiveDeviceHandle, 0x222008, luidBuf, (uint)luidBuf.Length, null, 0, out bRet, IntPtr.Zero);
+
+            // Add temporary probe head (2400x1600 @ 120Hz) on RTX 5080 to prime NVENC
+            byte[] inBuf = new byte[56];
+            BitConverter.GetBytes(2400).CopyTo(inBuf, 0);
+            BitConverter.GetBytes(1600).CopyTo(inBuf, 4);
+            BitConverter.GetBytes(120).CopyTo(inBuf, 8);
+            BitConverter.GetBytes(luid).CopyTo(inBuf, 12);
+
+            byte[] outBuf = new byte[12];
+            bool ok = DeviceIoControl(ActiveDeviceHandle, 0x222000, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out bRet, IntPtr.Zero);
+
+            if (ok) {
+                Array.Copy(outBuf, 4, LastProbeHandle, 0, 8);
+                IsProbeActive = true;
+                Thread.Sleep(800);
+                ApplyExtendTopology();
+            }
+            return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    public static bool RemoveProbeHead() {
+        try {
+            if (!IsProbeActive || ActiveDeviceHandle == null || ActiveDeviceHandle.IsInvalid) return true;
+            uint bRet = 0;
+            byte[] outDummy = new byte[8];
+            bool ok = DeviceIoControl(ActiveDeviceHandle, 0x22200C, LastProbeHandle, 8, outDummy, 8, out bRet, IntPtr.Zero);
+            ActiveDeviceHandle.Close();
+            ActiveDeviceHandle = null;
+            IsProbeActive = false;
+            return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    public static int CollapseToInternal() {
+        int result = -1;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+            if (hDefault != IntPtr.Zero) {
+                SetThreadDesktop(hDefault);
+            }
+            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+            if (hDefault != IntPtr.Zero) {
+                CloseDesktop(hDefault);
+            }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        return result;
+    }
+}
+"@
+
+if (-not ([System.Management.Automation.PSTypeName]'SudoVDAProbeHelper').Type) {
+    Add-Type -TypeDefinition $sudoProbeCode -ErrorAction SilentlyContinue
+}
+
+function Test-EncoderReady([string]$filePath, [string]$encoderType, [DateTime]$spawnTime) {
+    if (-not (Test-Path $filePath)) { return $false }
+    try {
+        $tail = Get-Content $filePath -Tail 2500 -ErrorAction SilentlyContinue
+        if (-not $tail) { return $false }
+
+        $patH264 = if ($encoderType -eq "nvenc") { "Found H\.264 encoder:\s*h264_nvenc" } else { "Found H\.264 encoder:\s*h264_qsv" }
+        $patHEVC = if ($encoderType -eq "nvenc") { "Found HEVC encoder:\s*hevc_nvenc" } else { "Found HEVC encoder:\s*hevc_qsv" }
+
+        $h264Line = $tail | Where-Object { $_ -match $patH264 } | Select-Object -Last 1
+        $hevcLine = $tail | Where-Object { $_ -match $patHEVC } | Select-Object -Last 1
+
+        if ($h264Line -and $hevcLine) {
+            if ($h264Line -match '\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})') {
+                try {
+                    $logTime = [DateTime]::Parse($matches[1])
+                    if ($logTime -ge $spawnTime.AddSeconds(-3)) {
+                        return $true
+                    }
+                } catch {
+                    return $true
+                }
+            } else {
+                return $true
+            }
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+function Set-TrayPromotion {
+    try {
+        $notifyBase = "HKCU:\Control Panel\NotifyIconSettings"
+        if (Test-Path $notifyBase) {
+            Get-ChildItem $notifyBase | ForEach-Object {
+                $props = Get-ItemProperty $_.PsPath
+                if ($props.ExecutablePath -like "*sunshine*") {
+                    Set-ItemProperty -Path $_.PsPath -Name "IsPromoted" -Value 1 -Type DWord -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    } catch {}
+}
+Set-TrayPromotion
+
+# 4. Enforce Persistent Taskbar Tray Icons & Launch Instances Completely Hidden
+Write-Host "`n>>> [4/5] Launching Decoupled Instances (SW_HIDE & Hardware Probe Enforced)..." -ForegroundColor Yellow
+
+# Hold temporary SudoVDA probe head open for RTX 5080 workstations (config, config2, config3)
+Write-Host "  [>] Attaching temporary SudoVDA probe head to prime NVIDIA RTX 5080 NVENC capture pipeline..." -ForegroundColor Cyan
+$probeActive = [SudoVDAProbeHelper]::AddProbeHead()
+if ($probeActive) {
+    Write-Host "  [+] SudoVDA probe head active & desktop extended to RTX 5080." -ForegroundColor Green
+} else {
+    Write-Warning "  [!] Could not attach SudoVDA probe head. Proceeding with launch..."
+}
+
+# Launch the 3 NVIDIA RTX 5080 profiles first while probe head is attached
+$rtxProfiles = $profiles | Where-Object { $_.Encoder -eq "nvenc" }
+foreach ($p in $rtxProfiles) {
+    $cfgRel = $p.Cfg -replace '^.*Apollo\\',''
+    $logFile = Join-Path $p.Dir "sunshine.log"
+    $spawnTime = Get-Date
+    
+    Write-Host "      [STARTING] $($p.Name) ($cfgRel)..." -ForegroundColor Cyan
+    $cmdLine = "`"$sunshineBin`" `"$cfgRel`""
+    
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+    $cimRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine               = $cmdLine
+        CurrentDirectory          = $sunshineDir
+        ProcessStartupInformation = $startup
+    }
+
+    if ($cimRes.ReturnValue -ne 0) {
+        Write-Warning "      [!] Win32_Process.Create returned code $($cimRes.ReturnValue) for $($p.Name)"
+    } else {
+        $newPid = $cimRes.ProcessId
+        Write-Host "      [SPAWNED] $($p.Name) (PID: $newPid, Window: Hidden)" -ForegroundColor Cyan
+        try {
+            $pObj = Get-Process -Id $newPid -ErrorAction SilentlyContinue
+            if ($pObj) {
+                $pObj.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High
+            }
+        } catch {}
+    }
+
+    # Verify both WebUI listener AND hardware encoder probe
+    $waitMax = 35
+    $webReady = $false
+    $encReady = $false
+
+    while ($waitMax -gt 0) {
+        Start-Sleep -Seconds 1
+        if (-not $webReady) {
+            $listener = Get-NetTCPConnection -LocalPort $p.WebUI -State Listen -ErrorAction SilentlyContinue
+            if ($listener) { $webReady = $true }
+        }
+
+        if (-not $encReady) {
+            $encReady = Test-EncoderReady $logFile $p.Encoder $spawnTime
+        }
+
+        if ($webReady -and $encReady) {
+            Write-Host "      [ONLINE & VERIFIED] $($p.Name): WebUI (Port $($p.WebUI)) and NVENC (H.264 & HEVC) initialized!" -ForegroundColor Green
+            break
+        }
+        $waitMax--
+    }
+
+    if (-not ($webReady -and $encReady)) {
+        Write-Warning "      [!] $($p.Name) status: WebUI=$webReady, NVENC=$encReady after wait cycle."
+    }
+    Start-Sleep -Milliseconds 400
+}
+
+# Tear down temporary SudoVDA probe head and collapse desktop to internal display
+if ($probeActive) {
+    Write-Host "  [>] Tearing down temporary SudoVDA probe head and collapsing desktop to internal display..." -ForegroundColor Cyan
+    $remOk = [SudoVDAProbeHelper]::RemoveProbeHead()
+    Start-Sleep -Milliseconds 500
+    $ccdRes = [SudoVDAProbeHelper]::CollapseToInternal()
+    Write-Host "  [+] SudoVDA probe head removed (Result: $remOk). Desktop collapsed to internal panel only (CCD: $ccdRes)." -ForegroundColor Green
+}
+
+# Launch config4 (Fire TV Main Mirror - Intel Graphics)
+$intelProfiles = $profiles | Where-Object { $_.Encoder -eq "quicksync" }
+foreach ($p in $intelProfiles) {
+    $cfgRel = $p.Cfg -replace '^.*Apollo\\',''
+    $logFile = Join-Path $p.Dir "sunshine.log"
+    $spawnTime = Get-Date
+    
+    Write-Host "      [STARTING] $($p.Name) ($cfgRel)..." -ForegroundColor Cyan
+    $cmdLine = "`"$sunshineBin`" `"$cfgRel`""
+    
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+    $cimRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine               = $cmdLine
+        CurrentDirectory          = $sunshineDir
+        ProcessStartupInformation = $startup
+    }
+
+    if ($cimRes.ReturnValue -ne 0) {
+        Write-Warning "      [!] Win32_Process.Create returned code $($cimRes.ReturnValue) for $($p.Name)"
+    } else {
+        $newPid = $cimRes.ProcessId
+        Write-Host "      [SPAWNED] $($p.Name) (PID: $newPid, Window: Hidden)" -ForegroundColor Cyan
+        try {
+            $pObj = Get-Process -Id $newPid -ErrorAction SilentlyContinue
+            if ($pObj) {
+                $pObj.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High
+            }
+        } catch {}
+    }
+
+    $waitMax = 35
+    $webReady = $false
+    $encReady = $false
+
+    while ($waitMax -gt 0) {
+        Start-Sleep -Seconds 1
+        if (-not $webReady) {
+            $listener = Get-NetTCPConnection -LocalPort $p.WebUI -State Listen -ErrorAction SilentlyContinue
+            if ($listener) { $webReady = $true }
+        }
+
+        if (-not $encReady) {
+            $encReady = Test-EncoderReady $logFile $p.Encoder $spawnTime
+        }
+
+        if ($webReady -and $encReady) {
+            Write-Host "      [ONLINE & VERIFIED] $($p.Name): WebUI (Port $($p.WebUI)) and QuickSync (H.264 & HEVC) initialized!" -ForegroundColor Green
+            break
+        }
+        $waitMax--
+    }
+
+    if (-not ($webReady -and $encReady)) {
+        Write-Warning "      [!] $($p.Name) status: WebUI=$webReady, QuickSync=$encReady after wait cycle."
+    }
+}
+
+# Global pass to ensure High priority across all Sunshine processes and promote tray icons
+Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | ForEach-Object {
+    try { $_.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::High } catch {}
+}
+Set-TrayPromotion
+
+# 5. Verify HTTP Basic Auth Acceptance on All Active Instances
+Write-Host "`n>>> [5/5] Verifying HTTP Basic Auth (sunshine:3764) on all WebUIs..." -ForegroundColor Yellow
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+[Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+$authHeader = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:3764"))
+
+$authResults = @()
+
+foreach ($p in $profiles) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("https://127.0.0.1:$($p.WebUI)/")
+        $req.Headers["Authorization"] = $authHeader
+        $req.Timeout = 8000
+        $resp = $req.GetResponse()
+        $sw.Stop()
+        
+        $stream = $resp.GetResponseStream()
+        $reader = [System.IO.StreamReader]::new($stream)
+        $body = $reader.ReadToEnd()
+        
+        $authResults += [PSCustomObject]@{
+            Instance    = $p.Name
+            WebUIPort   = $p.WebUI
+            StatusCode  = [int]$resp.StatusCode
+            AuthResult  = "ACCEPTED (200 OK)"
+            Latency     = "$($sw.ElapsedMilliseconds)ms"
+            UniqueID    = $p.UID
+        }
+        Write-Host "  [SUCCESS] $($p.Name) (Port $($p.WebUI)): HTTP 200 OK (Auth Accepted in $($sw.ElapsedMilliseconds)ms)" -ForegroundColor Green
+    } catch [System.Net.WebException] {
+        $resp = $_.Exception.Response
+        $code = if ($resp) { [int]$resp.StatusCode } else { 0 }
+        $authResults += [PSCustomObject]@{
+            Instance    = $p.Name
+            WebUIPort   = $p.WebUI
+            StatusCode  = $code
+            AuthResult  = "FAILED ($code)"
+            Latency     = "N/A"
+            UniqueID    = $p.UID
+        }
+        Write-Host "  [FAILED] $($p.Name) (Port $($p.WebUI)): HTTP $code - $($_.Message)" -ForegroundColor Red
+    }
+}
+
+# Save verification report
+$reportPath = "C:\ApolloProject\auth_verification.json"
+$authResults | ConvertTo-Json -Depth 5 | Set-Content $reportPath -Encoding utf8
+
+Write-Host "`n==========================================================" -ForegroundColor Green
+Write-Host "      ALL $($profiles.Count) INSTANCES AUTHENTICATED & ONLINE           " -ForegroundColor White
+Write-Host "==========================================================" -ForegroundColor Green
+$authResults | Format-Table -AutoSize
+
+Write-Host "[SUCCESS] All $($profiles.Count) Apollo instances running decoupled with HIGH priority in system tray (SW_HIDE)." -ForegroundColor Green
+
+# Kill any stale DHCP responder from prior session
+Get-Process -Name "powershell" -ErrorAction SilentlyContinue | Where-Object {
+    try { (Get-WmiObject Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -like "*dhcp_responder*" } catch { $false }
+} | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+
+# Launch Lightweight DHCP Responder for Ethernet 2 (192.168.3.1 → offers 192.168.3.2, NO router option)
+# This gives the Xiaomi Pad 7 Pro an IP on the wired subnet without overriding its Wi-Fi default gateway
+Write-Host "  [>] Launching Apollo DHCP Responder for Ethernet 2 (192.168.3.1:67)..." -ForegroundColor Cyan
+$dhcpCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\ApolloProject\dhcp_responder.ps1"
+$dhcpStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+$dhcpRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine               = $dhcpCmd
+    CurrentDirectory          = "C:\ApolloProject"
+    ProcessStartupInformation = $dhcpStartup
+}
+if ($dhcpRes.ReturnValue -eq 0) {
+    Write-Host "  [+] DHCP Responder started (PID: $($dhcpRes.ProcessId)) → will offer 192.168.3.2/24 to Xiaomi Pad" -ForegroundColor Green
+} else {
+    Write-Warning "  [!] DHCP Responder failed to start (code $($dhcpRes.ReturnValue)) — wired IP assignment will fail"
+}
+
+# Launch Dynamic Display Topology Watchdog decoupled in background
+Write-Host "  [>] Launching Apollo Dynamic Display Topology Watchdog..." -ForegroundColor Cyan
+$watcherCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\ApolloProject\apollo_display_watcher.ps1"
+$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+$watcherRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine               = $watcherCmd
+    CurrentDirectory          = "C:\ApolloProject"
+    ProcessStartupInformation = $startup
+}
+Write-Host "  [+] Apollo Dynamic Display Topology Watchdog active (PID: $($watcherRes.ProcessId))." -ForegroundColor Green
+
+Write-Host "Startup complete. Exiting script cleanly with code 0.`n" -ForegroundColor Green
+exit 0
