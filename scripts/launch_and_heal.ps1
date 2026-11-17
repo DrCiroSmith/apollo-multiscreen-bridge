@@ -42,6 +42,31 @@ function Sync-WiredPriorityAndGating {
     $roamTcpRule = "Apollo Roam Gating (Wired Active Block TCP)"
     $roamUdpRule = "Apollo Roam Gating (Wired Active Block UDP)"
 
+    # Ensure Roam Gating rule templates exist before attempting to toggle them.
+    # setup_firewall.ps1 provisions them once, but guard here in case they're missing.
+    $tcpExists = Get-NetFirewallRule -DisplayName $roamTcpRule -ErrorAction SilentlyContinue
+    if (-not $tcpExists) {
+        try {
+            New-NetFirewallRule -DisplayName $roamTcpRule -Direction Inbound -Action Block -Protocol TCP `
+                -LocalPort @("48184","48189","48190","48210") -InterfaceAlias "Wi-Fi" `
+                -Profile Any -Enabled False `
+                -Description "Dynamic Roam Gating: Blocks Roam TCP on Wi-Fi when USB-C is docked" `
+                -ErrorAction Stop | Out-Null
+            if (-not $Silent) { Write-Host "  [+] Created Roam TCP gating rule (Enabled=False standby)" -ForegroundColor DarkYellow }
+        } catch { if (-not $Silent) { Write-Host "  [!] Could not create Roam TCP rule (need elevated session): $_" -ForegroundColor DarkYellow } }
+    }
+    $udpExists = Get-NetFirewallRule -DisplayName $roamUdpRule -ErrorAction SilentlyContinue
+    if (-not $udpExists) {
+        try {
+            New-NetFirewallRule -DisplayName $roamUdpRule -Direction Inbound -Action Block -Protocol UDP `
+                -LocalPort @("48198-48210") -InterfaceAlias "Wi-Fi" `
+                -Profile Any -Enabled False `
+                -Description "Dynamic Roam Gating: Blocks Roam UDP on Wi-Fi when USB-C is docked" `
+                -ErrorAction Stop | Out-Null
+            if (-not $Silent) { Write-Host "  [+] Created Roam UDP gating rule (Enabled=False standby)" -ForegroundColor DarkYellow }
+        } catch { if (-not $Silent) { Write-Host "  [!] Could not create Roam UDP rule (need elevated session): $_" -ForegroundColor DarkYellow } }
+    }
+
     # Graceful NIC-absent handling: Get-NetAdapter may return $null if NIC is not present
     $wiredNic = Get-NetAdapter -InterfaceAlias $wiredAlias -ErrorAction SilentlyContinue
     $wiredIp  = Get-NetIPAddress -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue |

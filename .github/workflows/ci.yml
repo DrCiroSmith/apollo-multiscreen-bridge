@@ -1,0 +1,147 @@
+name: Apollo Bridge CI
+
+on:
+  push:
+    branches: [ main, dev ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  validate-profiles:
+    name: Validate Profile Schema & Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate profiles.sample.json is valid JSON
+        run: |
+          python3 -c "
+          import json, sys
+          with open('config/profiles.sample.json') as f:
+              data = json.load(f)
+          print('JSON valid: OK')
+
+          # Required top-level keys
+          for key in ['version', 'general', 'profiles']:
+              assert key in data, f'Missing top-level key: {key}'
+
+          # Required general keys
+          for key in ['sunshine_dir', 'sunshine_bin', 'stagger_delay_ms']:
+              assert key in data['general'], f'Missing general key: {key}'
+
+          # Validate each profile
+          seen_ports = set()
+          seen_ids   = set()
+          required_profile_keys = ['id', 'name', 'config_dir', 'port_base', 'webui_port', 'display', 'network', 'role']
+          required_display_keys = ['display_index', 'virtual_display', 'refresh_rate']
+          required_network_keys = ['interface_alias', 'priority_metric']
+
+          for prof in data['profiles']:
+              # Required keys
+              for k in required_profile_keys:
+                  assert k in prof, f\"Profile '{prof.get('id','?')}' missing key: {k}\"
+
+              # No duplicate port_base
+              port = prof['port_base']
+              assert port not in seen_ports, f'Duplicate port_base {port}'
+              seen_ports.add(port)
+
+              # No duplicate id
+              pid = prof['id']
+              assert pid not in seen_ids, f'Duplicate profile id: {pid}'
+              seen_ids.add(pid)
+
+              # webui_port = port_base + 1
+              assert prof['webui_port'] == port + 1, \
+                  f\"Profile '{pid}': webui_port ({prof['webui_port']}) must equal port_base+1 ({port+1})\"
+
+              # display keys
+              for k in required_display_keys:
+                  assert k in prof['display'], f\"Profile '{pid}' display missing: {k}\"
+
+              # network keys
+              for k in required_network_keys:
+                  assert k in prof['network'], f\"Profile '{pid}' network missing: {k}\"
+
+              # 3:2 tablet profiles must advertise even-integer resolutions
+              if 'aspect_ratio' in prof['display'] and prof['display']['aspect_ratio'] == '3:2':
+                  if 'resolution_native' in prof['display']:
+                      w, h = map(int, prof['display']['resolution_native'].split('x'))
+                      assert w % 2 == 0 and h % 2 == 0, \
+                          f\"Profile '{pid}': 3:2 native resolution {w}x{h} has odd dimensions (NVENC requires even integers)\"
+                  if 'resolution_scaled' in prof['display']:
+                      w, h = map(int, prof['display']['resolution_scaled'].split('x'))
+                      assert w % 2 == 0 and h % 2 == 0, \
+                          f\"Profile '{pid}': 3:2 scaled resolution {w}x{h} has odd dimensions\"
+
+          print(f'Profiles validated: {len(data[\"profiles\"])} profiles, {len(seen_ports)} unique ports — all OK')
+          sys.exit(0)
+          "
+
+      - name: Verify port offset formula (port_base + 1 = webui_port)
+        run: |
+          python3 -c "
+          import json
+          with open('config/profiles.sample.json') as f:
+              data = json.load(f)
+          for p in data['profiles']:
+              assert p['webui_port'] == p['port_base'] + 1, \
+                  f\"{p['name']}: webui_port {p['webui_port']} != port_base+1 {p['port_base']+1}\"
+          print('Port offset formula: all OK')
+          "
+
+      - name: Verify no two profiles share interface_alias + port_base collision
+        run: |
+          python3 -c "
+          import json
+          with open('config/profiles.sample.json') as f:
+              data = json.load(f)
+          ports = [p['port_base'] for p in data['profiles']]
+          assert len(ports) == len(set(ports)), f'Duplicate port_base detected: {ports}'
+          print('No port collisions: OK')
+          "
+
+      - name: Check scripts exist and are non-empty
+        run: |
+          for f in scripts/launch_and_heal.ps1 scripts/selftest.ps1 scripts/bootstrap.ps1 scripts/stop_apollo_hidden.vbs; do
+            [ -s "$f" ] || { echo "MISSING or EMPTY: $f"; exit 1; }
+            echo "OK: $f ($(wc -c < $f) bytes)"
+          done
+
+      - name: Lint PowerShell syntax (pwsh)
+        if: success()
+        shell: pwsh
+        run: |
+          $errors = @()
+          Get-ChildItem scripts/*.ps1 | ForEach-Object {
+              $tokens = $null
+              $parseErrors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+              if ($parseErrors.Count -gt 0) {
+                  $parseErrors | ForEach-Object { Write-Host "SYNTAX ERROR in $($_.Extent.File): $($_.Message)" }
+                  $errors += $_.FullName
+              } else {
+                  Write-Host "OK: $($_.Name)"
+              }
+          }
+          if ($errors.Count -gt 0) { exit 1 }
+
+  validate-docs:
+    name: Validate Markdown Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required doc files exist
+        run: |
+          for f in docs/network-topology.md docs/virtual-displays.md README.md; do
+            [ -s "$f" ] || { echo "MISSING: $f"; exit 1; }
+            echo "OK: $f"
+          done
+
+      - name: Verify Xiaomi Pad 7 Pro resolutions documented
+        run: |
+          grep -q "3200x2136" docs/network-topology.md || { echo "Missing 3200x2136 in network-topology.md"; exit 1; }
+          grep -q "2400x1600" docs/network-topology.md || { echo "Missing 2400x1600 in network-topology.md"; exit 1; }
+          grep -q "Xiaomi Pad 7 Pro" docs/network-topology.md || { echo "Missing Xiaomi Pad 7 Pro in network-topology.md"; exit 1; }
+          echo "Resolution docs: OK"
