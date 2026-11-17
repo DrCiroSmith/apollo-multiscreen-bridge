@@ -1,4 +1,4 @@
-﻿{
+{
     "$schema":  "https://json-schema.org/draft/2020-12/schema",
     "version":  "1.2.0",
     "description":  "SAMPLE / template profile configuration â€” copy to profiles.json and adjust paths \u0026 UUIDs for your system",
