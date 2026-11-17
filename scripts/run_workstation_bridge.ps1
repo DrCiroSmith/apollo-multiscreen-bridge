@@ -1,4 +1,4 @@
-﻿# Apollo Multi-Screen Bridge - Startup & Auth Engine
+# Apollo Multi-Screen Bridge - Startup & Auth Engine
 [CmdletBinding()]
 param()
 
@@ -241,6 +241,20 @@ public class SudoVDAProbeHelper {
         }
     }
 
+    [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+    [DllImport("user32.dll")] public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, IntPtr currentTopologyId);
+    [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME deviceName);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAYCONFIG_DEVICE_INFO_HEADER { public uint type; public uint size; long adapterId; public uint id; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header; public uint flags; public uint outputTechnology;
+        public ushort edidManufactureId; public ushort edidProductCodeId; public uint connectorInstance;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string monitorFriendlyDeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
+    }
+
     public static bool RemoveProbeHead() {
         try {
             if (!IsProbeActive || ActiveDeviceHandle == null || ActiveDeviceHandle.IsInvalid) return true;
@@ -250,6 +264,49 @@ public class SudoVDAProbeHelper {
             ActiveDeviceHandle.Close();
             ActiveDeviceHandle = null;
             IsProbeActive = false;
+
+            // Deactivate probe target path specifically in CCD
+            try {
+                Thread t = new Thread(() => {
+                    IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+                    if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+
+                    uint numPaths = 0, numModes = 0;
+                    GetDisplayConfigBufferSizes(0x00000002, out numPaths, out numModes);
+                    byte[] paths = new byte[numPaths * 72];
+                    byte[] modes = new byte[numModes * 64];
+                    int qRes = QueryDisplayConfig(0x00000002, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
+                    if (qRes == 0) {
+                        int matched = 0;
+                        for (int i = 0; i < numPaths; i++) {
+                            int offset = i * 72;
+                            long targetAdapter = BitConverter.ToInt64(paths, offset + 20);
+                            uint targetId = BitConverter.ToUInt32(paths, offset + 28);
+
+                            DISPLAYCONFIG_TARGET_DEVICE_NAME tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                            tName.header.type = 2;
+                            tName.header.size = (uint)Marshal.SizeOf(tName);
+                            tName.header.id = targetId;
+
+                            DisplayConfigGetDeviceInfo(ref tName);
+                            string friendly = tName.monitorFriendlyDeviceName ?? "";
+
+                            if (targetId == 262 || friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 || friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0) {
+                                BitConverter.GetBytes((uint)0).CopyTo(paths, offset + 68);
+                                matched++;
+                            }
+                        }
+                        if (matched > 0) {
+                            SetDisplayConfig(numPaths, paths, numModes, modes, 0x00000080 | 0x00000020 | 0x00000400);
+                        }
+                    }
+                    if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+                });
+                t.SetApartmentState(ApartmentState.STA);
+                t.Start();
+                t.Join();
+            } catch {}
+
             return ok;
         } catch {
             return false;
