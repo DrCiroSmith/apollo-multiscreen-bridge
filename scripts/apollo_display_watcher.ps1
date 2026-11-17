@@ -1,4 +1,4 @@
-﻿# Apollo Multi-Screen Bridge - Dynamic Display Topology & Auto-Extend Watchdog
+# Apollo Multi-Screen Bridge - Dynamic Display Topology & Auto-Extend Watchdog
 # v2.0 - Per-instance stream state tracking + Link-Aware Sensing (USB-C Ethernet 2 failover)
 [CmdletBinding()]
 param()
@@ -536,30 +536,45 @@ function Handle-WiredUnplug {
 # 1. Physical/virtual NIC must report Status = "Up"
 # 2. Peer tablet on the wired direct link (192.168.3.x) must respond to an ARP/ICMP probe
 #    This guarantees Apollo Roam is NEVER gated off Wi-Fi if the wired path to the tablet isn't live!
+$script:wiredFailCount = 0
+
 function Test-WiredPeerReachable {
     try {
-        # Check active ARP neighbor table first (fastest, 0 latency)
-        $neighbor = Get-NetNeighbor -InterfaceAlias $WIRED_NIC_ALIAS -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-                    Where-Object { 
-                        $_.State -in @("Reachable", "Stale") -and 
-                        $_.IPAddress -notlike "224.*" -and 
-                        $_.IPAddress -notlike "239.*" -and 
-                        $_.IPAddress -ne "192.168.3.255" -and 
-                        $_.LinkLayerAddress -ne "00-00-00-00-00-00" -and
-                        $_.LinkLayerAddress -ne ""
-                    }
-        if ($neighbor) { return $true }
+        # 1. Fast check: active TCP connection to Wired Sunshine instance (47989/47984)
+        $tcpActive = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object {
+            $_.LocalPort -in @(47989, 47984) -and $_.State -eq 'Established' -and $_.RemoteAddress -like "192.168.3.*"
+        }
+        if ($tcpActive) {
+            $script:wiredFailCount = 0
+            return $true
+        }
 
-        # Fast ICMP probe to common static/DHCP tablet IPs on 192.168.3.0/24 (timeout 150ms)
+        # 2. Active ICMP ping probe: 2 attempts x 250ms timeout to 192.168.3.2
+        # NEVER trust Stale/Delay/Incomplete ARP cache entries!
         $ping = New-Object System.Net.NetworkInformation.Ping
-        foreach ($targetIp in @("192.168.3.2", "192.168.3.3", "192.168.3.100")) {
+        $pingSuccess = $false
+        for ($i = 0; $i -lt 2; $i++) {
             try {
-                $reply = $ping.Send($targetIp, 150)
+                $reply = $ping.Send("192.168.3.2", 250)
                 if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
-                    return $true
+                    $pingSuccess = $true
+                    break
                 }
             } catch {}
         }
+
+        if ($pingSuccess) {
+            $script:wiredFailCount = 0
+            return $true
+        }
+
+        # 3. Flap damping: require 2 consecutive failed polling cycles before declaring unreachable
+        $script:wiredFailCount++
+        if ($script:wiredFailCount -lt 2) {
+            # Still in grace period, report previous state as reachable
+            return $true
+        }
+
         return $false
     } catch {
         return $false
