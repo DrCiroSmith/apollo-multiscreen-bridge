@@ -1,6 +1,12 @@
-# Apollo Multi-Screen Bridge - Startup & Auth Engine
+﻿# Apollo Multi-Screen Bridge - Startup & Auth Engine
 [CmdletBinding()]
 param()
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    & schtasks.exe /run /tn "ApolloWorkstationBridge" 2>&1 | Out-Null
+    exit 0
+}
 
 $ErrorActionPreference = "Continue"
 
