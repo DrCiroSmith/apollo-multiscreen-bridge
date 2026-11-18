@@ -47,7 +47,7 @@ using System.Runtime.InteropServices;
 
 public class DisplayWatcherHelper {
     [DllImport("user32.dll")]
-    public static extern int SetDisplayConfig(uint numPathArrayElements, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex=0)] byte[] pathArray, uint numModeInfoArrayElements, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex=2)] byte[] modeInfoArray, uint flags);
+    public static extern int SetDisplayConfig(uint numPathArrayElements, [In] DISPLAYCONFIG_PATH_INFO[] pathArray, uint numModeInfoArrayElements, [In] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, uint flags);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -62,7 +62,7 @@ public class DisplayWatcherHelper {
     public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
 
     [DllImport("user32.dll")]
-    public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, IntPtr currentTopologyId);
+    public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] DISPLAYCONFIG_PATH_INFO[] pathArray, ref uint numModeInfoArrayElements, [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, IntPtr currentTopologyId);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct LUID { public uint LowPart; public int HighPart; }
@@ -76,8 +76,8 @@ public class DisplayWatcherHelper {
     [StructLayout(LayoutKind.Sequential)]
     public struct DISPLAYCONFIG_PATH_INFO { public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo; public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo; public uint flags; }
 
-    [StructLayout(LayoutKind.Sequential)]
-    public struct DISPLAYCONFIG_MODE_INFO { public uint infoType; public uint id; public LUID adapterId; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 64)] public byte[] modeInfo; }
+    [StructLayout(LayoutKind.Explicit)]
+    public struct DISPLAYCONFIG_MODE_INFO { [FieldOffset(0)] public uint infoType; [FieldOffset(4)] public uint id; [FieldOffset(8)] public LUID adapterId; }
 
     const uint SDC_TOPOLOGY_EXTEND  = 0x00000004;
     const uint SDC_TOPOLOGY_INTERNAL = 0x00000001;
@@ -85,6 +85,8 @@ public class DisplayWatcherHelper {
     const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020;
     const uint SDC_ALLOW_CHANGES    = 0x00000400;
     const uint QDC_ALL_PATHS        = 0x00000002;
+    const uint QDC_ONLY_ACTIVE_PATHS = 0x00000001;
+    const uint DISPLAYCONFIG_PATH_MODE_IDX_INVALID = 0xFFFFFFFF;
     const uint DESKTOP_ALL          = 0x01FF;
 
     // REMOVED: Global SDC_TOPOLOGY_EXTEND wakes ALL dormant SudoVDA targets (ghost displays).
@@ -107,95 +109,114 @@ public class DisplayWatcherHelper {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
     }
 
+    // DEACTIVATE recipe: Query QDC_ONLY_ACTIVE_PATHS -> build filtered keep array -> drop ghosts
     public static int ActivateTargetsForStreaming(uint[] targetIdsToKeepActive) {
         int result = -1;
         Thread t = new Thread(() => {
             IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
             if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
 
+            // Step 1: Query QDC_ONLY_ACTIVE_PATHS (NOT QDC_ALL_PATHS)
             uint numPaths = 0, numModes = 0;
-            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out numPaths, out numModes);
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out numPaths, out numModes);
             if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
-            byte[] paths = new byte[numPaths * 72];
-            byte[] modes = new byte[numModes * 64];
-            int res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
-            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
+            var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
+            var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
+            uint topo = 0;
+            int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
+            if (topo == 0) { } // suppress unused variable warning
+            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
-            const int PATH_FLAGS_OFFSET = 68;
-            const int TARGET_ID_OFFSET = 28;
-            const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
-
+            // Step 2: Build filtered keep array - DROP ghost paths completely
             var keepSet = new System.Collections.Generic.HashSet<uint>(targetIdsToKeepActive);
+            var keptPaths = new System.Collections.Generic.List<DISPLAYCONFIG_PATH_INFO>();
 
-            for (int i = 0; i < numPaths; i++) {
-                int offset = i * 72;
-                uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
-                uint targetId = BitConverter.ToUInt32(paths, offset + TARGET_ID_OFFSET);
-
+            foreach (var path in activePaths) {
+                uint targetId = path.targetInfo.id;
                 bool isPhysical = targetId >= 10000;
                 bool isSudoVda = targetId < 10000;
 
-                uint newFlags = flags;
                 if (isPhysical) {
-                    newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
-                } else if (isSudoVda) {
-                    if (keepSet.Contains(targetId)) {
-                        newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
-                    } else {
-                        newFlags = flags & ~DISPLAYCONFIG_PATH_ACTIVE;
-                    }
+                    // Always keep physical displays (DISPLAY1)
+                    keptPaths.Add(path);
+                } else if (isSudoVda && keepSet.Contains(targetId)) {
+                    // Keep only streaming instances' SudoVDA targets
+                    keptPaths.Add(path);
                 }
-
-                if (newFlags != flags) {
-                    BitConverter.GetBytes(newFlags).CopyTo(paths, offset + PATH_FLAGS_OFFSET);
-                }
+                // Ghost SudoVDA targets are DROPPED completely from the array
             }
 
-            uint setFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-            result = SetDisplayConfig(numPaths, paths, numModes, modes, setFlags);
+            // Step 3: Pass filtered array with SDC_USE_SUPPLIED_DISPLAY_CONFIG
+            result = SetDisplayConfig((uint)keptPaths.Count, keptPaths.ToArray(), numModes, activeModes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
             if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
         });
         t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
         return result;
     }
 
+    // ACTIVATE recipe: QDC_ONLY_ACTIVE_PATHS (find used source IDs) + QDC_ALL_PATHS (find inactive target)
     public static uint ActivateOneSudoVdaTarget() {
+        int result = -1;
         uint foundTargetId = 0;
         Thread t = new Thread(() => {
             IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
             if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
 
+            // Step 1: Query QDC_ONLY_ACTIVE_PATHS to find source IDs already in use
             uint numPaths = 0, numModes = 0;
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out numPaths, out numModes);
+            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
+
+            var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
+            var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
+            uint topo = 0;
+            int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
+            if (topo == 0) { } // suppress unused variable warning
+            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
+
+            var usedSourceIds = new System.Collections.Generic.HashSet<uint>();
+            LUID sudoVdaAdapterId = default(LUID);
+            foreach (var path in activePaths) {
+                if (path.targetInfo.id < 10000) { // SudoVDA target
+                    usedSourceIds.Add(path.sourceInfo.id);
+                    sudoVdaAdapterId = path.sourceInfo.adapterId;
+                }
+            }
+
+            // Step 2: Query QDC_ALL_PATHS to find one inactive target with unused sourceId
+            numPaths = 0; numModes = 0;
             GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out numPaths, out numModes);
             if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
-            byte[] paths = new byte[numPaths * 72];
-            byte[] modes = new byte[numModes * 64];
-            int res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
+            var allPaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
+            var allModes = new DISPLAYCONFIG_MODE_INFO[numModes];
+            res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, allPaths, ref numModes, allModes, IntPtr.Zero);
             if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
-            const int PATH_FLAGS_OFFSET = 68;
-            const int TARGET_ID_OFFSET = 28;
-            const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
-
+            // Step 3: Find one inactive SudoVDA target whose sourceId is NOT already used
+            int foundIndex = -1;
             for (int i = 0; i < numPaths; i++) {
-                int offset = i * 72;
-                uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
-                bool isActive = (flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
-                uint targetId = BitConverter.ToUInt32(paths, offset + TARGET_ID_OFFSET);
-
-                if (!isActive && targetId < 10000) {
-                    uint newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
-                    BitConverter.GetBytes(newFlags).CopyTo(paths, offset + PATH_FLAGS_OFFSET);
+                bool isActive = (allPaths[i].flags & 0x00000001) != 0;
+                uint targetId = allPaths[i].targetInfo.id;
+                if (!isActive && targetId < 10000 && !usedSourceIds.Contains(allPaths[i].sourceInfo.id)) {
+                    foundIndex = i;
                     foundTargetId = targetId;
                     break;
                 }
             }
 
-            if (foundTargetId != 0) {
-                uint flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-                SetDisplayConfig(numPaths, paths, numModes, modes, flags);
+            if (foundIndex >= 0) {
+                // Step 4: Set flags = ACTIVE, modeInfoIdx = 0xFFFFFFFF for both source and target
+                allPaths[foundIndex].flags = 0x00000001; // DISPLAYCONFIG_PATH_ACTIVE
+                allPaths[foundIndex].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                allPaths[foundIndex].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+                // Build combined array: active paths + the new path
+                var combinedPaths = new System.Collections.Generic.List<DISPLAYCONFIG_PATH_INFO>(activePaths);
+                combinedPaths.Add(allPaths[foundIndex]);
+
+                result = SetDisplayConfig((uint)combinedPaths.Count, combinedPaths.ToArray(), numModes, allModes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
             }
             if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
         });
@@ -218,19 +239,15 @@ public class DisplayWatcherHelper {
     public static int CountActiveDisplays() {
         try {
             uint pAct = 0, mAct = 0;
-            GetDisplayConfigBufferSizes(0x00000001, out pAct, out mAct);
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out pAct, out mAct);
             if (pAct == 0) return 1;
-            var paths = new byte[pAct * 72];
-            var modes = new byte[mAct * 64];
-            int qErr = QueryDisplayConfig(0x00000001, ref pAct, paths, ref mAct, modes, IntPtr.Zero);
+            var paths = new DISPLAYCONFIG_PATH_INFO[pAct];
+            var modes = new DISPLAYCONFIG_MODE_INFO[mAct];
+            int qErr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pAct, paths, ref mAct, modes, IntPtr.Zero);
             if (qErr != 0) return 1;
             int count = 0;
-            const int PATH_FLAGS_OFFSET = 68;
-            const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
             for (int i = 0; i < pAct; i++) {
-                int offset = i * 72;
-                uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
-                if ((flags & DISPLAYCONFIG_PATH_ACTIVE) != 0) count++;
+                if ((paths[i].flags & 0x00000001) != 0) count++;
             }
             return count > 0 ? count : 1;
         } catch { return 1; }
