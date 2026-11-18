@@ -170,12 +170,12 @@ public class SudoVDAProbeHelper {
     public struct DISPLAYCONFIG_PATH_SOURCE_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint statusFlags; }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct DISPLAYCONFIG_PATH_TARGET_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint outputTechnology; public uint rotation; public uint scaling; public uint refreshRateNumerator; public uint refreshRateDenominator; public uint scanLineOrdering; public bool targetAvailable; public uint statusFlags; }
+    public struct DISPLAYCONFIG_PATH_TARGET_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint outputTechnology; public uint rotation; public uint scaling; public uint refreshRateNumerator; public uint refreshRateDenominator; public uint scanLineOrdering; public int targetAvailable; public uint statusFlags; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct DISPLAYCONFIG_PATH_INFO { public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo; public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo; public uint flags; }
 
-    [StructLayout(LayoutKind.Explicit)]
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
     public struct DISPLAYCONFIG_MODE_INFO { [FieldOffset(0)] public uint infoType; [FieldOffset(4)] public uint id; [FieldOffset(8)] public LUID adapterId; }
 
     const uint SDC_TOPOLOGY_EXTEND = 0x00000004;
@@ -183,8 +183,8 @@ public class SudoVDAProbeHelper {
     const uint SDC_APPLY = 0x00000080;
     const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020;
     const uint SDC_ALLOW_CHANGES = 0x00000400;
-    const uint QDC_ALL_PATHS = 0x00000002;
-    const uint QDC_ONLY_ACTIVE_PATHS = 0x00000001;
+    const uint QDC_ALL_PATHS = 0x00000001;
+    const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
     const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
     const uint DISPLAYCONFIG_PATH_MODE_IDX_INVALID = 0xFFFFFFFF;
     const uint DESKTOP_ALL = 0x01FF;

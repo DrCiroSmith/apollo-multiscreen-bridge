@@ -71,12 +71,12 @@ public class DisplayWatcherHelper {
     public struct DISPLAYCONFIG_PATH_SOURCE_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint statusFlags; }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct DISPLAYCONFIG_PATH_TARGET_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint outputTechnology; public uint rotation; public uint scaling; public uint refreshRateNumerator; public uint refreshRateDenominator; public uint scanLineOrdering; public bool targetAvailable; public uint statusFlags; }
+    public struct DISPLAYCONFIG_PATH_TARGET_INFO { public LUID adapterId; public uint id; public uint modeInfoIdx; public uint outputTechnology; public uint rotation; public uint scaling; public uint refreshRateNumerator; public uint refreshRateDenominator; public uint scanLineOrdering; public int targetAvailable; public uint statusFlags; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct DISPLAYCONFIG_PATH_INFO { public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo; public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo; public uint flags; }
 
-    [StructLayout(LayoutKind.Explicit)]
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
     public struct DISPLAYCONFIG_MODE_INFO { [FieldOffset(0)] public uint infoType; [FieldOffset(4)] public uint id; [FieldOffset(8)] public LUID adapterId; }
 
     const uint SDC_TOPOLOGY_EXTEND  = 0x00000004;
@@ -84,8 +84,8 @@ public class DisplayWatcherHelper {
     const uint SDC_APPLY            = 0x00000080;
     const uint SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020;
     const uint SDC_ALLOW_CHANGES    = 0x00000400;
-    const uint QDC_ALL_PATHS        = 0x00000002;
-    const uint QDC_ONLY_ACTIVE_PATHS = 0x00000001;
+    const uint QDC_ALL_PATHS        = 0x00000001;
+    const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
     const uint DISPLAYCONFIG_PATH_MODE_IDX_INVALID = 0xFFFFFFFF;
     const uint DESKTOP_ALL          = 0x01FF;
 
@@ -451,8 +451,8 @@ public class WatcherProbeHelper {
         } catch { return false; }
     }
     [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
-    [DllImport("user32.dll")] public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, IntPtr currentTopologyId);
-    [DllImport("user32.dll")] public static extern int SetDisplayConfig(uint numPathArrayElements, [In] byte[] pathArray, uint numModeInfoArrayElements, [In] byte[] modeInfoArray, uint flags);
+    [DllImport("user32.dll")] public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] DISPLAYCONFIG_PATH_INFO[] pathArray, ref uint numModeInfoArrayElements, [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, IntPtr currentTopologyId);
+    [DllImport("user32.dll")] public static extern int SetDisplayConfig(uint numPathArrayElements, [In] DISPLAYCONFIG_PATH_INFO[] pathArray, uint numModeInfoArrayElements, [In] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, uint flags);
     [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME deviceName);
 
     public const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
