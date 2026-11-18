@@ -230,59 +230,7 @@ public class SudoVDAProbeHelper {
         Thread t = new Thread(() => {
             IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
             if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
-
-            // Step 1: Query QDC_ONLY_ACTIVE_PATHS for currently active paths
-            uint numPaths = 0, numModes = 0;
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out numPaths, out numModes);
-            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = 0; return; }
-
-            var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
-            var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
-            int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
-            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
-
-            // Step 2: Query QDC_ALL_PATHS to find inactive SudoVDA probe targets
-            numPaths = 0; numModes = 0;
-            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out numPaths, out numModes);
-            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = 0; return; }
-
-            var allPaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
-            var allModes = new DISPLAYCONFIG_MODE_INFO[numModes];
-            res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, allPaths, ref numModes, allModes, IntPtr.Zero);
-            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
-
-            // Step 3: Build combined array: active paths + inactive probe targets to activate
-            var combinedPaths = new System.Collections.Generic.List<DISPLAYCONFIG_PATH_INFO>(activePaths);
-            bool anyActivated = false;
-
-            for (int i = 0; i < numPaths; i++) {
-                bool isActive = (allPaths[i].flags & 0x00000001) != 0;
-                uint targetId = allPaths[i].targetInfo.id;
-                bool isSudoVda = targetId < 10000;
-
-                if (!isActive && isSudoVda) {
-                    var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
-                    tName.header.type = 2;
-                    tName.header.size = (uint)Marshal.SizeOf(tName);
-                    tName.header.adapterId = ((long)allPaths[i].targetInfo.adapterId.HighPart << 32) | (uint)allPaths[i].targetInfo.adapterId.LowPart;
-                    tName.header.id = targetId;
-                    int derr = DisplayConfigGetDeviceInfo(ref tName);
-                    string friendly = tName.monitorFriendlyDeviceName ?? "";
-
-                    if (friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        allPaths[i].flags = 0x00000001; // ACTIVE
-                        allPaths[i].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                        allPaths[i].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                        combinedPaths.Add(allPaths[i]);
-                        anyActivated = true;
-                    }
-                }
-            }
-
-            if (anyActivated) {
-                result = SetDisplayConfig((uint)combinedPaths.Count, combinedPaths.ToArray(), numModes, allModes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
-            }
+            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
             if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
         });
         t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
