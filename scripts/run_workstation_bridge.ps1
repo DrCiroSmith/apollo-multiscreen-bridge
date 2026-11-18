@@ -122,7 +122,7 @@ public class SudoVDAProbeHelper {
     public static extern bool DeviceIoControl(SafeFileHandle hDevice, uint dwIoControlCode, byte[] lpInBuffer, uint nInBufferSize, byte[] lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
 
     [DllImport("user32.dll")]
-    public static extern int SetDisplayConfig(uint numPathArrayElements, IntPtr pathArray, uint numModeInfoArrayElements, IntPtr modeInfoArray, uint flags);
+    public static extern int SetDisplayConfig(uint numPathArrayElements, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex=0)] byte[] pathArray, uint numModeInfoArrayElements, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex=2)] byte[] modeInfoArray, uint flags);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -164,6 +164,7 @@ public class SudoVDAProbeHelper {
 
     public static SafeFileHandle ActiveDeviceHandle = null;
     public static byte[] LastProbeGuid = new byte[16];  // 16-byte GUID for IOCTL 0x22200C removal parity
+    public static uint ProbeTargetId = 0;               // TargetID of the active probe head
     public static bool IsProbeActive = false;
 
     public static long GetNvidiaDisplayLuid() {
@@ -229,7 +230,9 @@ public class SudoVDAProbeHelper {
                 Array.Copy(guidBytes, 0, LastProbeGuid, 0, 16);
                 IsProbeActive = true;
                 Thread.Sleep(800);
-                // REMOVED: ApplyExtendTopology() — use ReconcileDisplays() / targeted activation instead.
+                // REMOVED: ApplyExtendTopology() — use targeted activation instead.
+                // Activate the probe target path so NVENC works on headless RTX 5080.
+                ActivateProbeTargetPath();
             }
             return ok;
         } catch {
@@ -251,6 +254,53 @@ public class SudoVDAProbeHelper {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
     }
 
+    // Activate the probe target path via targeted CCD activation
+    public static void ActivateProbeTargetPath() {
+        try {
+            Thread t = new Thread(() => {
+                IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+                if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+
+                uint numPaths = 0, numModes = 0;
+                GetDisplayConfigBufferSizes(0x00000002, out numPaths, out numModes);
+                if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
+
+                byte[] paths = new byte[numPaths * 72];
+                byte[] modes = new byte[numModes * 64];
+                int qRes = QueryDisplayConfig(0x00000002, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
+                if (qRes != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
+
+                const int PATH_FLAGS_OFFSET = 68;
+                const int TARGET_ID_OFFSET = 28;
+                const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+
+                uint foundTid = 0;
+                for (int i = 0; i < numPaths; i++) {
+                    int offset = i * 72;
+                    uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
+                    bool isActive = (flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                    uint targetId = BitConverter.ToUInt32(paths, offset + TARGET_ID_OFFSET);
+
+                    if (!isActive && targetId < 10000) {
+                        uint newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
+                        BitConverter.GetBytes(newFlags).CopyTo(paths, offset + PATH_FLAGS_OFFSET);
+                        foundTid = targetId;
+                        break;
+                    }
+                }
+
+                if (foundTid != 0) {
+                    ProbeTargetId = foundTid;
+                    SetDisplayConfig(numPaths, paths, numModes, modes, 0x00000080 | 0x00000020 | 0x00000400);
+                }
+                if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join();
+        } catch {}
+    }
+
     public static bool RemoveProbeHead() {
         try {
             if (!IsProbeActive || ActiveDeviceHandle == null || ActiveDeviceHandle.IsInvalid) return true;
@@ -261,47 +311,37 @@ public class SudoVDAProbeHelper {
             ActiveDeviceHandle = null;
             IsProbeActive = false;
 
-            // Deactivate probe target path specifically in CCD
-            try {
-                Thread t = new Thread(() => {
-                    IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
-                    if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+            // Deactivate probe's specific TargetID via CCD
+            if (ProbeTargetId > 0) {
+                try {
+                    Thread t = new Thread(() => {
+                        IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+                        if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
 
-                    uint numPaths = 0, numModes = 0;
-                    GetDisplayConfigBufferSizes(0x00000002, out numPaths, out numModes);
-                    byte[] paths = new byte[numPaths * 72];
-                    byte[] modes = new byte[numModes * 64];
-                    int qRes = QueryDisplayConfig(0x00000002, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
-                    if (qRes == 0) {
-                        int matched = 0;
-                        for (int i = 0; i < numPaths; i++) {
-                            int offset = i * 72;
-                            long targetAdapter = BitConverter.ToInt64(paths, offset + 20);
-                            uint targetId = BitConverter.ToUInt32(paths, offset + 28);
-
-                            DISPLAYCONFIG_TARGET_DEVICE_NAME tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
-                            tName.header.type = 2;
-                            tName.header.size = (uint)Marshal.SizeOf(tName);
-                            tName.header.id = targetId;
-
-                            DisplayConfigGetDeviceInfo(ref tName);
-                            string friendly = tName.monitorFriendlyDeviceName ?? "";
-
-                            if (targetId == 262 || friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 || friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0) {
-                                BitConverter.GetBytes((uint)0).CopyTo(paths, offset + 68);
-                                matched++;
+                        uint numPaths = 0, numModes = 0;
+                        GetDisplayConfigBufferSizes(0x00000002, out numPaths, out numModes);
+                        byte[] paths = new byte[numPaths * 72];
+                        byte[] modes = new byte[numModes * 64];
+                        int qRes = QueryDisplayConfig(0x00000002, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
+                        if (qRes == 0) {
+                            for (int i = 0; i < numPaths; i++) {
+                                int offset = i * 72;
+                                uint targetId = BitConverter.ToUInt32(paths, offset + 28);
+                                if (targetId == ProbeTargetId) {
+                                    BitConverter.GetBytes((uint)0).CopyTo(paths, offset + 68);
+                                    break;
+                                }
                             }
-                        }
-                        if (matched > 0) {
                             SetDisplayConfig(numPaths, paths, numModes, modes, 0x00000080 | 0x00000020 | 0x00000400);
                         }
-                    }
-                    if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
-                });
-                t.SetApartmentState(ApartmentState.STA);
-                t.Start();
-                t.Join();
-            } catch {}
+                        if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+                    });
+                    t.SetApartmentState(ApartmentState.STA);
+                    t.Start();
+                    t.Join();
+                } catch {}
+                ProbeTargetId = 0;
+            }
 
             return ok;
         } catch {
@@ -316,7 +356,7 @@ public class SudoVDAProbeHelper {
             if (hDefault != IntPtr.Zero) {
                 SetThreadDesktop(hDefault);
             }
-            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+            result = SetDisplayConfig(0, null, 0, null, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
             if (hDefault != IntPtr.Zero) {
                 CloseDesktop(hDefault);
             }

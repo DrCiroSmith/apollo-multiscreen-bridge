@@ -47,7 +47,7 @@ using System.Runtime.InteropServices;
 
 public class DisplayWatcherHelper {
     [DllImport("user32.dll")]
-    public static extern int SetDisplayConfig(uint numPathArrayElements, IntPtr pathArray, uint numModeInfoArrayElements, IntPtr modeInfoArray, uint flags);
+    public static extern int SetDisplayConfig(uint numPathArrayElements, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex=0)] byte[] pathArray, uint numModeInfoArrayElements, [MarshalAs(UnmanagedType.LPArray, SizeParamIndex=2)] byte[] modeInfoArray, uint flags);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
@@ -62,7 +62,7 @@ public class DisplayWatcherHelper {
     public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
 
     [DllImport("user32.dll")]
-    public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] DISPLAYCONFIG_PATH_INFO[] pathInfoArray, ref uint numModeInfoArrayElements, [Out] DISPLAYCONFIG_MODE_INFO[] modeInfoArray, IntPtr currentTopologyId);
+    public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] byte[] pathArray, ref uint numModeInfoArrayElements, [Out] byte[] modeInfoArray, IntPtr currentTopologyId);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct LUID { public uint LowPart; public int HighPart; }
@@ -107,7 +107,7 @@ public class DisplayWatcherHelper {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
     }
 
-    public static int ActivateTargetsForStreaming() {
+    public static int ActivateTargetsForStreaming(uint[] targetIdsToKeepActive) {
         int result = -1;
         Thread t = new Thread(() => {
             IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
@@ -115,45 +115,36 @@ public class DisplayWatcherHelper {
 
             uint numPaths = 0, numModes = 0;
             GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out numPaths, out numModes);
-            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return 0; }
+            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
             byte[] paths = new byte[numPaths * 72];
             byte[] modes = new byte[numModes * 64];
             int res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
-            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return res; }
+            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
 
             const int PATH_FLAGS_OFFSET = 68;
+            const int TARGET_ID_OFFSET = 28;
             const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+
+            var keepSet = new System.Collections.Generic.HashSet<uint>(targetIdsToKeepActive);
 
             for (int i = 0; i < numPaths; i++) {
                 int offset = i * 72;
                 uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
-                bool isActive = (flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                uint targetId = BitConverter.ToUInt32(paths, offset + TARGET_ID_OFFSET);
 
-                long targetAdapter = BitConverter.ToInt64(paths, offset + 20);
-                uint targetId = BitConverter.ToUInt32(paths, offset + 28);
-
-                DISPLAYCONFIG_TARGET_DEVICE_NAME tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
-                tName.header.type = 2;
-                tName.header.size = (uint)Marshal.SizeOf(tName);
-                tName.header.adapterId = targetAdapter;
-                tName.header.id = targetId;
-                DisplayConfigGetDeviceInfo(ref tName);
-                string devPath = tName.monitorDevicePath ?? "";
-                string friendly = tName.monitorFriendlyDeviceName ?? "";
-
-                bool isInternal = devPath.IndexOf("\\\\.\\DISPLAY1", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                  friendly.IndexOf("DISPLAY1", StringComparison.OrdinalIgnoreCase) >= 0;
-                bool isSudoVda = devPath.IndexOf("SMKD1CE", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 friendly.IndexOf("SudoMaker", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                 friendly.IndexOf("SudoVDA", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool isPhysical = targetId >= 10000;
+                bool isSudoVda = targetId < 10000;
 
                 uint newFlags = flags;
-                if (isInternal) {
-                    newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE; // always keep internal on
-                } else if (isSudoVda && !isActive) {
-                    // SudoVDA targets are activated by the reconciler based on $streaming state.
-                    // Leave inactive here; ReconcileDisplays() decides.
+                if (isPhysical) {
+                    newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
+                } else if (isSudoVda) {
+                    if (keepSet.Contains(targetId)) {
+                        newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
+                    } else {
+                        newFlags = flags & ~DISPLAYCONFIG_PATH_ACTIVE;
+                    }
                 }
 
                 if (newFlags != flags) {
@@ -161,12 +152,55 @@ public class DisplayWatcherHelper {
                 }
             }
 
-            uint flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-            result = SetDisplayConfig(numPaths, paths, numModes, modes, flags);
+            uint setFlags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+            result = SetDisplayConfig(numPaths, paths, numModes, modes, setFlags);
             if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
         });
         t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
         return result;
+    }
+
+    public static uint ActivateOneSudoVdaTarget() {
+        uint foundTargetId = 0;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+            if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+
+            uint numPaths = 0, numModes = 0;
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out numPaths, out numModes);
+            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
+
+            byte[] paths = new byte[numPaths * 72];
+            byte[] modes = new byte[numModes * 64];
+            int res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, paths, ref numModes, modes, IntPtr.Zero);
+            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
+
+            const int PATH_FLAGS_OFFSET = 68;
+            const int TARGET_ID_OFFSET = 28;
+            const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+
+            for (int i = 0; i < numPaths; i++) {
+                int offset = i * 72;
+                uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
+                bool isActive = (flags & DISPLAYCONFIG_PATH_ACTIVE) != 0;
+                uint targetId = BitConverter.ToUInt32(paths, offset + TARGET_ID_OFFSET);
+
+                if (!isActive && targetId < 10000) {
+                    uint newFlags = flags | DISPLAYCONFIG_PATH_ACTIVE;
+                    BitConverter.GetBytes(newFlags).CopyTo(paths, offset + PATH_FLAGS_OFFSET);
+                    foundTargetId = targetId;
+                    break;
+                }
+            }
+
+            if (foundTargetId != 0) {
+                uint flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+                SetDisplayConfig(numPaths, paths, numModes, modes, flags);
+            }
+            if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+        });
+        t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
+        return foundTargetId;
     }
 
     public static int ApplyInternal() {
@@ -174,7 +208,7 @@ public class DisplayWatcherHelper {
         Thread t = new Thread(() => {
             IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
             if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
-            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
+            result = SetDisplayConfig(0, null, 0, null, SDC_TOPOLOGY_INTERNAL | SDC_APPLY);
             if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
         });
         t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
@@ -186,12 +220,18 @@ public class DisplayWatcherHelper {
             uint pAct = 0, mAct = 0;
             GetDisplayConfigBufferSizes(0x00000001, out pAct, out mAct);
             if (pAct == 0) return 1;
-            var paths = new DISPLAYCONFIG_PATH_INFO[pAct];
-            var modes = new DISPLAYCONFIG_MODE_INFO[mAct];
+            var paths = new byte[pAct * 72];
+            var modes = new byte[mAct * 64];
             int qErr = QueryDisplayConfig(0x00000001, ref pAct, paths, ref mAct, modes, IntPtr.Zero);
             if (qErr != 0) return 1;
             int count = 0;
-            for (int i = 0; i < pAct; i++) { if ((paths[i].flags & 1) != 0) count++; }
+            const int PATH_FLAGS_OFFSET = 68;
+            const uint DISPLAYCONFIG_PATH_ACTIVE = 0x00000001;
+            for (int i = 0; i < pAct; i++) {
+                int offset = i * 72;
+                uint flags = BitConverter.ToUInt32(paths, offset + PATH_FLAGS_OFFSET);
+                if ((flags & DISPLAYCONFIG_PATH_ACTIVE) != 0) count++;
+            }
             return count > 0 ? count : 1;
         } catch { return 1; }
     }
@@ -214,6 +254,67 @@ $streaming = @{
     "Apollo-iPad Wired" = $false
     "Apollo-iMac"       = $false
     "Apollo-iPad Roam"  = $false
+}
+
+# Track which SudoVDA TargetID belongs to which streaming instance
+$instanceTargetIds = @{}
+
+# Throttle state for Reconcile-Displays
+$lastReconcileTick = 0
+$script:RECONCILE_INTERVAL_SEC = 10
+$script:GRACE_PERIOD_SEC = 5
+$script:firstRun = $true
+
+# â”€â”€ Seed $streaming from last session state in each log â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# CRITICAL: If a stream is already active when the watcher starts (e.g. Apollo-iMac),
+# seed $streaming=$true so Reconcile-Displays does NOT kill it within 150ms.
+foreach ($wc in $watchedConfigs) {
+    if (Test-Path $wc.Log) {
+        $tailLines = Get-Content $wc.Log -Tail 80
+        $lastSessionActive = $false
+        foreach ($tline in $tailLines) {
+            if ($tline -match "Display mode for client|New streaming session started") { $lastSessionActive = $true }
+            if ($tline -match "CLIENT DISCONNECTED|Virtual Display removed successfully|Stopping stream|Quitting from system tray") { $lastSessionActive = $false }
+        }
+        if ($lastSessionActive) {
+            $streaming[$wc.Name] = $true
+            Log-Watcher "[$($wc.Name)] Seeded streaming state from log: ACTIVE (preserving live stream)"
+        } else {
+            Log-Watcher "[$($wc.Name)] Seeded streaming state from log: IDLE"
+        }
+    }
+}
+
+# Seed \$instanceTargetIds from currently active SudoVDA targets for streaming instances
+# Prevents Reconcile-Displays from deactivating targets that belong to live streams
+foreach (\$wc in \$watchedConfigs) {
+    if (\$streaming[\$wc.Name]) {
+        try {
+            \$numPaths = 0; \$numModes = 0
+            [DisplayWatcherHelper]::GetDisplayConfigBufferSizes(0x00000004, [ref]\$numPaths, [ref]\$numModes)
+            if (\$numPaths -gt 0) {
+                \$paths = New-Object byte[] (\$numPaths * 72)
+                \$modes = New-Object byte[] (\$numModes * 64)
+                \$res = [DisplayWatcherHelper]::QueryDisplayConfig(0x00000004, [ref]\$numPaths, \$paths, [ref]\$numModes, \$modes, [IntPtr]::Zero)
+                if (\$res -eq 0) {
+                    for (\$i = 0; \$i -lt \$numPaths; \$i++) {
+                        \$offset = \$i * 72
+                        \$targetId = [BitConverter]::ToUInt32(\$paths, \$offset + 28)
+                        \$flags = [BitConverter]::ToUInt32(\$paths, \$offset + 68)
+                        \$isActive = (\$flags -band 1) -ne 0
+                        if (\$isActive -and \$targetId -lt 10000) {
+                            if (-not \$instanceTargetIds.Contains(\$wc.Name)) {
+                                \$instanceTargetIds[\$wc.Name] = \$targetId
+                                Log-Watcher "[$(\$wc.Name)] Seeded TargetID \$targetId from active CCD path"
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {
+            Log-Watcher "[$(\$wc.Name)] Failed to seed TargetID: \$_"
+        }
+    }
 }
 
 # Initialise read offsets to current EOF so we don't re-process old entries
@@ -283,6 +384,7 @@ public class WatcherProbeHelper {
     const uint SDC_EXTEND = 0x00000084, SDC_INTERNAL = 0x00000081, DESKTOP_ALL = 0x01FF;
     public static SafeFileHandle ActiveHandle = null;
     public static byte[] LastProbeGuid = new byte[16];  // 16-byte GUID for IOCTL 0x22200C removal parity
+    public static uint ProbeTargetId = 0;               // TargetID of the active probe head
     public static bool IsActive = false;
     public static long GetNvidiaLuid() {
         try {
@@ -321,7 +423,12 @@ public class WatcherProbeHelper {
                 Array.Copy(guidBytes, 0, LastProbeGuid, 0, 16);
                 IsActive=true;
                 Thread.Sleep(600);
-                // REMOVED: global SDC_EXTEND here — use ReconcileDisplays() / targeted activation instead.
+                // REMOVED: global SDC_EXTEND here.
+                // Activate the probe target path via targeted activation so NVENC works on headless RTX 5080.
+                uint probeTid = ActivateOneSudoVdaTarget();
+                if (probeTid > 0) {
+                    ProbeTargetId = probeTid;
+                }
             }
             return ok;
         } catch { return false; }
@@ -404,7 +511,13 @@ public class WatcherProbeHelper {
             // IOCTL 0x22200C requires a 16-byte GUID, NOT an 8-byte pointer/handle.
             bool ok=DeviceIoControl(ActiveHandle,0x22200C,LastProbeGuid,16,dummy,8,out br,IntPtr.Zero);
             ActiveHandle.Close(); ActiveHandle=null; IsActive=false;
-            DeactivateMatchingTargets("Probe");
+            // Deactivate the probe's specific TargetID via CCD (not name-based matching)
+            if (ProbeTargetId > 0) {
+                var keep = new System.Collections.Generic.HashSet<uint>();
+                // ProbeTargetId is NOT in keepSet, so ActivateTargetsForStreaming will deactivate it
+                [DisplayWatcherHelper]::ActivateTargetsForStreaming(keep.ToArray());
+                ProbeTargetId = 0;
+            }
             return ok;
         } catch { return false; }
     }
@@ -771,23 +884,29 @@ if ($lastLinkState -eq "Up") {
 # Hard invariant: Active Displays == 1 (Internal) + Exact Number of Active Virtual-Display Streams
 function Reconcile-Displays {
     try {
+        # Throttle: only run every $RECONCILE_INTERVAL_SEC seconds unless forced
+        $nowSec = [int]((Get-Date).ToUniversalTime().Subtract((Get-Date "1970-01-01").ToUniversalTime()).TotalSeconds)
+        if ($nowSec - $lastReconcileTick -lt $script:RECONCILE_INTERVAL_SEC) { return }
+        $lastReconcileTick = $nowSec
+
         $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
         $streamingCount = 0
         foreach ($v in $streaming.Values) { if ($v) { $streamingCount++ } }
         $expected = 1 + $streamingCount
+
         if ($curActive -le $expected) { return }
+
         $excess = $curActive - $expected
         Log-Watcher "[RECONCILER] Active=$curActive Expected=$expected — deactivating $excess excess SudoVDA target(s)"
-        foreach ($name in $streaming.Keys) {
-            if (-not $streaming[$name]) {
-                switch ($name) {
-                    "Apollo-iPad Wired"  { [WatcherProbeHelper]::DeactivateMatchingTargets("Xiaomi")  | Out-Null }
-                    "Apollo-iPad Roam"   { [WatcherProbeHelper]::DeactivateMatchingTargets("Xiaomi-Roam") | Out-Null }
-                    "Apollo-iMac"        { [WatcherProbeHelper]::DeactivateMatchingTargets("iMac") | Out-Null }
-                }
-                [WatcherProbeHelper]::DeactivateMatchingTargets("Probe") | Out-Null
-            }
-        }
+
+        # Build list of TargetIDs to keep active: DISPLAY1 (physical) + streaming instances' SudoVDA targets
+        $keepTargetIds = @()
+        foreach ($tid in $instanceTargetIds.Values) { if ($tid -gt 0) { $keepTargetIds += $tid } }
+
+        # Apply targeted config: keep only physical displays + streaming instances' targets
+        $arr = uint[]@($keepTargetIds)
+        $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
+        Log-Watcher "[RECONCILER] ApplyTargetsForStreaming returned: $res"
     } catch {
         Log-Watcher "[RECONCILER-ERR] $_"
     }
@@ -808,14 +927,25 @@ while ($true) {
         $lines = Read-NewLogLines $wc
         foreach ($line in $lines) {
 
-            # CLIENT CONNECTED → trigger targeted single-monitor activation (NOT global SDC_TOPOLOGY_EXTEND)
+            # CLIENT CONNECTED → activate exactly one SudoVDA target for this instance
             if ($line -match "Display mode for client") {
                 if (-not $streaming[$wc.Name]) {
-                    Log-Watcher "[$($wc.Name)] Client connected → Triggering targeted display activation..."
-                    Start-Sleep -Milliseconds 300
-                    $extRes = [DisplayWatcherHelper]::ActivateTargetsForStreaming()
-                    Log-Watcher "[$($wc.Name)] ActivateTargetsForStreaming returned: $extRes"
-                    # Run reconciler immediately to enforce the invariant
+                    Log-Watcher "[$($wc.Name)] Client connected → Activating one SudoVDA target..."
+                    # Grace period: let Sunshine finish creating the virtual head
+                    Start-Sleep -Milliseconds 1000
+                    # Activate one inactive SudoVDA target and capture its TargetID
+                    $newTid = [DisplayWatcherHelper]::ActivateOneSudoVdaTarget()
+                    Log-Watcher "[$($wc.Name)] ActivateOneSudoVdaTarget returned TargetID: $newTid"
+                    if ($newTid -gt 0) {
+                        $instanceTargetIds[$wc.Name] = $newTid
+                        Log-Watcher "[$($wc.Name)] Recorded TargetID $newTid → $($wc.Name)"
+                    }
+                    # Apply targeted config: keep physical + streaming instances' targets only
+                    $arr = uint[]@($instanceTargetIds.Values | Where-Object { $_ -gt 0 })
+                    $extRes = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
+                    Log-Watcher "[$($wc.Name)] ApplyTargetsForStreaming returned: $extRes"
+                    # Force reconciler immediately (bypass throttle)
+                    $script:lastReconcileTick = 0
                     Reconcile-Displays
                 }
                 $streaming[$wc.Name] = $true
@@ -826,19 +956,31 @@ while ($true) {
                 Log-Watcher "[$($wc.Name)] Stream session ended."
                 $streaming[$wc.Name] = $false
 
-                # Deactivate this disconnected client's specific virtual display path so it doesn't linger
-                if ($wc.Name -eq "Apollo-iPad Roam") {
-                    [WatcherProbeHelper]::DeactivateMatchingTargets("Xiaomi-Roam") | Out-Null
-                    Log-Watcher "  [TOPOLOGY] Deactivated lingering Xiaomi-Roam virtual display."
-                } elseif ($wc.Name -eq "Apollo-iPad Wired") {
-                    [WatcherProbeHelper]::DeactivateMatchingTargets("Xiaomi") | Out-Null
-                    Log-Watcher "  [TOPOLOGY] Deactivated lingering Xiaomi wired virtual display."
-                } elseif ($wc.Name -eq "Apollo-iMac") {
-                    [WatcherProbeHelper]::DeactivateMatchingTargets("iMac") | Out-Null
-                    Log-Watcher "  [TOPOLOGY] Deactivated lingering iMac virtual display."
+                # Deactivate this disconnected client's specific SudoVDA target by TargetID
+                $tid = $instanceTargetIds[$wc.Name]
+                if ($tid -gt 0) {
+                    Log-Watcher "  [TOPOLOGY] Deactivating SudoVDA TargetID $tid for $($wc.Name)..."
+                    # Deactivate just this one target
+                    $keep = uint[]@()
+                    $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($keep)
+                    # Now reactivate remaining streaming instances' targets
+                    $remaining = @()
+                    foreach ($kv in $instanceTargetIds.GetEnumerator()) {
+                        if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $remaining += $kv.Value }
+                    }
+                    if ($remaining.Count -gt 0) {
+                        $arr = uint[]@($remaining)
+                        $res2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
+                        Log-Watcher "  [TOPOLOGY] Reactivated remaining targets: $($remaining -join ', ')"
+                    }
+                    $instanceTargetIds.Remove($wc.Name)
+                    Log-Watcher "  [TOPOLOGY] Removed TargetID mapping for $($wc.Name)"
+                } else {
+                    Log-Watcher "  [TOPOLOGY] No TargetID recorded for $($wc.Name), skipping target deactivation."
                 }
 
-                # Run reconciler immediately to enforce the invariant
+                # Force reconciler immediately (bypass throttle)
+                $script:lastReconcileTick = 0
                 Reconcile-Displays
 
                 # Only collapse to internal if ALL instances are idle
@@ -857,7 +999,11 @@ while ($true) {
         }
     }
     # Strict Display-to-Stream Reconciler: enforce Active Displays == 1 + streaming count
-    Reconcile-Displays
+    # Skip on first run to avoid deactivating targets before \$instanceTargetIds is seeded
+    if (-not \$script:firstRun) {
+        Reconcile-Displays
+    }
+    \$script:firstRun = $false
 
 
     # â”€â”€ Link-Aware Sensing: poll USB-C NIC state every $LINK_POLL_MS ms â”€â”€â”€â”€â”€â”€
