@@ -89,10 +89,72 @@ public class DisplayWatcherHelper {
     const uint DISPLAYCONFIG_PATH_MODE_IDX_INVALID = 0xFFFFFFFF;
     const uint DESKTOP_ALL          = 0x01FF;
 
-    // REMOVED: Global SDC_TOPOLOGY_EXTEND wakes ALL dormant SudoVDA targets (ghost displays).
-    // Use ActivateTargetsForStreaming() + ReconcileDisplays() for targeted single-monitor activation.
+    // Targeted activation: activate ONLY SudoVDA probe targets (friendly_name "SudoMakerVDD")
+    // NOT global SDC_TOPOLOGY_EXTEND which wakes ALL dormant targets (ghost displays).
+    // Used at bridge startup and watcher restart to activate the probe head for NVENC.
     public static int ApplyExtend() {
-        return 0; // No-op: global extend disabled.
+        int result = -1;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
+            if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+
+            // Step 1: Query QDC_ONLY_ACTIVE_PATHS for currently active paths
+            uint numPaths = 0, numModes = 0;
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out numPaths, out numModes);
+            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = 0; return; }
+
+            var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
+            var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
+            int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
+            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
+
+            // Step 2: Query QDC_ALL_PATHS to find inactive SudoVDA probe targets
+            numPaths = 0; numModes = 0;
+            GetDisplayConfigBufferSizes(QDC_ALL_PATHS, out numPaths, out numModes);
+            if (numPaths == 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = 0; return; }
+
+            var allPaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
+            var allModes = new DISPLAYCONFIG_MODE_INFO[numModes];
+            res = QueryDisplayConfig(QDC_ALL_PATHS, ref numPaths, allPaths, ref numModes, allModes, IntPtr.Zero);
+            if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
+
+            // Step 3: Build combined array: active paths + inactive probe targets to activate
+            var combinedPaths = new System.Collections.Generic.List<DISPLAYCONFIG_PATH_INFO>(activePaths);
+            bool anyActivated = false;
+
+            for (int i = 0; i < numPaths; i++) {
+                bool isActive = (allPaths[i].flags & 0x00000001) != 0;
+                uint targetId = allPaths[i].targetInfo.id;
+                bool isSudoVda = targetId < 10000;
+
+                if (!isActive && isSudoVda) {
+                    // Check friendly name for "SudoMakerVDD" probe identification
+                    var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                    tName.header.type = 2;
+                    tName.header.size = (uint)Marshal.SizeOf(tName);
+                    tName.header.adapterId = ((long)allPaths[i].targetInfo.adapterId.HighPart << 32) | (uint)allPaths[i].targetInfo.adapterId.LowPart;
+                    tName.header.id = targetId;
+                    int derr = DisplayConfigGetDeviceInfo(ref tName);
+                    string friendly = tName.monitorFriendlyDeviceName ?? "";
+
+                    if (friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        allPaths[i].flags = 0x00000001; // ACTIVE
+                        allPaths[i].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                        allPaths[i].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                        combinedPaths.Add(allPaths[i]);
+                        anyActivated = true;
+                    }
+                }
+            }
+
+            if (anyActivated) {
+                result = SetDisplayConfig((uint)combinedPaths.Count, combinedPaths.ToArray(), numModes, activeModes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            }
+            if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+        });
+        t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
+        return result;
     }
 
     [DllImport("user32.dll")]
@@ -123,9 +185,7 @@ public class DisplayWatcherHelper {
 
             var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
             var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
-            uint topo = 0;
             int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
-            if (topo == 0) { } // suppress unused variable warning
             if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
             // Step 2: Build filtered keep array - DROP ghost paths completely
@@ -140,11 +200,29 @@ public class DisplayWatcherHelper {
                 if (isPhysical) {
                     // Always keep physical displays (DISPLAY1)
                     keptPaths.Add(path);
-                } else if (isSudoVda && keepSet.Contains(targetId)) {
-                    // Keep only streaming instances' SudoVDA targets
-                    keptPaths.Add(path);
+                } else if (isSudoVda) {
+                    // Keep streaming instances' targets AND probe targets (SudoMakerVDD for NVENC)
+                    if (keepSet.Contains(targetId)) {
+                        keptPaths.Add(path);
+                    } else {
+                        // Check if this is a probe target - keep it active for NVENC
+                        var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                        tName.header.type = 2;
+                        tName.header.size = (uint)Marshal.SizeOf(tName);
+                        tName.header.adapterId = ((long)path.targetInfo.adapterId.HighPart << 32) | (uint)path.targetInfo.adapterId.LowPart;
+                        tName.header.id = targetId;
+                        int derr = DisplayConfigGetDeviceInfo(ref tName);
+                        string friendly = tName.monitorFriendlyDeviceName ?? "";
+
+                        bool isProbe = friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (isProbe) {
+                            keptPaths.Add(path); // Keep probe target active for NVENC
+                        }
+                        // Ghost client targets are DROPPED completely from the array
+                    }
                 }
-                // Ghost SudoVDA targets are DROPPED completely from the array
             }
 
             // Step 3: Pass filtered array with SDC_USE_SUPPLIED_DISPLAY_CONFIG
@@ -170,9 +248,7 @@ public class DisplayWatcherHelper {
 
             var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
             var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
-            uint topo = 0;
             int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
-            if (topo == 0) { } // suppress unused variable warning
             if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); return; }
 
             var usedSourceIds = new System.Collections.Generic.HashSet<uint>();
@@ -200,9 +276,23 @@ public class DisplayWatcherHelper {
                 bool isActive = (allPaths[i].flags & 0x00000001) != 0;
                 uint targetId = allPaths[i].targetInfo.id;
                 if (!isActive && targetId < 10000 && !usedSourceIds.Contains(allPaths[i].sourceInfo.id)) {
-                    foundIndex = i;
-                    foundTargetId = targetId;
-                    break;
+                    // Skip probe targets (friendly_name "SudoMakerVDD") - those are managed by ApplyExtend()
+                    var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                    tName.header.type = 2;
+                    tName.header.size = (uint)Marshal.SizeOf(tName);
+                    tName.header.adapterId = ((long)allPaths[i].targetInfo.adapterId.HighPart << 32) | (uint)allPaths[i].targetInfo.adapterId.LowPart;
+                    tName.header.id = targetId;
+                    int derr = DisplayConfigGetDeviceInfo(ref tName);
+                    string friendly = tName.monitorFriendlyDeviceName ?? "";
+
+                    bool isProbe = friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                   friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                    if (!isProbe) {
+                        foundIndex = i;
+                        foundTargetId = targetId;
+                        break;
+                    }
                 }
             }
 
@@ -308,11 +398,11 @@ foreach (\$wc in \$watchedConfigs) {
     if (\$streaming[\$wc.Name]) {
         try {
             \$numPaths = 0; \$numModes = 0
-            [DisplayWatcherHelper]::GetDisplayConfigBufferSizes(0x00000004, [ref]\$numPaths, [ref]\$numModes)
+            [DisplayWatcherHelper]::GetDisplayConfigBufferSizes(2, [ref]\$numPaths, [ref]\$numModes)
             if (\$numPaths -gt 0) {
                 \$paths = New-Object byte[] (\$numPaths * 72)
                 \$modes = New-Object byte[] (\$numModes * 64)
-                \$res = [DisplayWatcherHelper]::QueryDisplayConfig(0x00000004, [ref]\$numPaths, \$paths, [ref]\$numModes, \$modes, [IntPtr]::Zero)
+                \$res = [DisplayWatcherHelper]::QueryDisplayConfig(2, [ref]\$numPaths, \$paths, [ref]\$numModes, \$modes, [IntPtr]::Zero)
                 if (\$res -eq 0) {
                     for (\$i = 0; \$i -lt \$numPaths; \$i++) {
                         \$offset = \$i * 72
@@ -406,7 +496,7 @@ public class WatcherProbeHelper {
     public static long GetNvidiaLuid() {
         try {
             Guid g = new Guid("770aae78-f26f-4dba-a829-253c83d1b387"); IntPtr pF;
-            if (CreateDXGIFactory1(ref g, out pF) != 0) return 0;
+            if (CreateDXGIFactory1(ref g, out pF) != 0) return;
             IntPtr vt = Marshal.ReadIntPtr(pF);
             var en = (EnumAdapters1Delegate)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, 12*IntPtr.Size), typeof(EnumAdapters1Delegate));
             long luid=0; uint i=0; IntPtr pA;
@@ -418,7 +508,7 @@ public class WatcherProbeHelper {
                 Marshal.Release(pA); i++;
             }
             Marshal.Release(pF); return luid;
-        } catch { return 0; }
+        } catch { return; }
     }
     public static bool AddProbeHead(int w, int h, int hz) {
         try {
