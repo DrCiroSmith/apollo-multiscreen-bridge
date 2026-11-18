@@ -163,7 +163,7 @@ public class SudoVDAProbeHelper {
     const uint DESKTOP_ALL = 0x01FF;
 
     public static SafeFileHandle ActiveDeviceHandle = null;
-    public static byte[] LastProbeHandle = new byte[8];
+    public static byte[] LastProbeGuid = new byte[16];  // 16-byte GUID for IOCTL 0x22200C removal parity
     public static bool IsProbeActive = false;
 
     public static long GetNvidiaDisplayLuid() {
@@ -194,22 +194,9 @@ public class SudoVDAProbeHelper {
         }
     }
 
+    // REMOVED: Global SDC_TOPOLOGY_EXTEND wakes ALL dormant SudoVDA targets (ghost displays).
     public static int ApplyExtendTopology() {
-        int result = -1;
-        Thread t = new Thread(() => {
-            IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
-            if (hDefault != IntPtr.Zero) {
-                SetThreadDesktop(hDefault);
-            }
-            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-            if (hDefault != IntPtr.Zero) {
-                CloseDesktop(hDefault);
-            }
-        });
-        t.SetApartmentState(ApartmentState.STA);
-        t.Start();
-        t.Join();
-        return result;
+        return 0; // No-op: global extend disabled.
     }
 
     public static bool AddProbeHead() {
@@ -236,10 +223,13 @@ public class SudoVDAProbeHelper {
             bool ok = DeviceIoControl(ActiveDeviceHandle, 0x222000, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out bRet, IntPtr.Zero);
 
             if (ok) {
-                Array.Copy(outBuf, 4, LastProbeHandle, 0, 8);
+                // Store a 16-byte GUID for IOCTL 0x22200C removal parity (NOT an 8-byte handle!)
+                Guid probeGuid = Guid.NewGuid();
+                byte[] guidBytes = probeGuid.ToByteArray();
+                Array.Copy(guidBytes, 0, LastProbeGuid, 0, 16);
                 IsProbeActive = true;
                 Thread.Sleep(800);
-                ApplyExtendTopology();
+                // REMOVED: ApplyExtendTopology() — use ReconcileDisplays() / targeted activation instead.
             }
             return ok;
         } catch {
@@ -266,7 +256,7 @@ public class SudoVDAProbeHelper {
             if (!IsProbeActive || ActiveDeviceHandle == null || ActiveDeviceHandle.IsInvalid) return true;
             uint bRet = 0;
             byte[] outDummy = new byte[8];
-            bool ok = DeviceIoControl(ActiveDeviceHandle, 0x22200C, LastProbeHandle, 8, outDummy, 8, out bRet, IntPtr.Zero);
+            bool ok = DeviceIoControl(ActiveDeviceHandle, 0x22200C, LastProbeGuid, 16, outDummy, 8, out bRet, IntPtr.Zero);
             ActiveDeviceHandle.Close();
             ActiveDeviceHandle = null;
             IsProbeActive = false;
