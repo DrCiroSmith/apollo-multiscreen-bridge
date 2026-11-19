@@ -718,5 +718,27 @@ $watcherRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Argu
 }
 Write-Host "  [+] Apollo Dynamic Display Topology Watchdog active (PID: $($watcherRes.ProcessId))." -ForegroundColor Green
 
+# Launch WiinUPro (Wii U Pro Controller -> Virtual Xbox 360 Bridge) if not already running
+$wiinUProBin = "C:\Program Files\WiinUPro\WiinUPro.exe"
+if (Test-Path $wiinUProBin) {
+    $runningWiinUPro = Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue
+    if (-not $runningWiinUPro) {
+        Write-Host "  [>] Launching WiinUPro Controller Bridge..." -ForegroundColor Cyan
+        $wiinStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+        $wiinRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine               = "`"$wiinUProBin`""
+            CurrentDirectory          = "C:\Program Files\WiinUPro"
+            ProcessStartupInformation = $wiinStartup
+        }
+        if ($wiinRes.ReturnValue -eq 0) {
+            Write-Host "  [+] WiinUPro Controller Bridge active (PID: $($wiinRes.ProcessId))." -ForegroundColor Green
+        } else {
+            Write-Warning "  [!] Failed to launch WiinUPro (code $($wiinRes.ReturnValue))."
+        }
+    } else {
+        Write-Host "  [+] WiinUPro Controller Bridge already running (PID: $($runningWiinUPro[0].Id))." -ForegroundColor Green
+    }
+}
+
 Write-Host "Startup complete. Exiting script cleanly with code 0.`n" -ForegroundColor Green
 exit 0

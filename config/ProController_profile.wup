@@ -1,0 +1,625 @@
+{
+  "MainAssignments": [
+    {
+      "input": "proLUP",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 17
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proLDOWN",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 16
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proLRIGHT",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 15
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proLLEFT",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 14
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proRUP",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 21
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proRDOWN",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 20
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proRRIGHT",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 19
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proRLEFT",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 18
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proZL",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 12
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proZR",
+      "collection": [
+        {
+          "type": 5,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": {
+            "Device": 1,
+            "Axis": 13
+          },
+          "xinputButtonAssignment": null,
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proUP",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 1,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proDOWN",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 2,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proLEFT",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 4,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proRIGHT",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 8,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proA",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 4096,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proB",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 8192,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proX",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 16384,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proY",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 32768,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proL",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 256,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proR",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 512,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proLS",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 64,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proRS",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 128,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proSTART",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 16,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proSELECT",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 32,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    },
+    {
+      "input": "proHOME",
+      "collection": [
+        {
+          "type": 6,
+          "keyboardAssignment": null,
+          "mouseAssignment": null,
+          "mouseButtonAssignment": null,
+          "mouseScrollAssignment": null,
+          "shiftAssignment": null,
+          "xinputAxisAssignment": null,
+          "xinputButtonAssignment": {
+            "Device": 1,
+            "Button": 1024,
+            "TurboEnabled": false,
+            "TurboRate": 200,
+            "Threshold": 0.1,
+            "InverseInput": false
+          },
+          "vjoyButtonAssignment": null,
+          "vjoyAxisAssignment": null,
+          "vjoyPOVAssignment": null,
+          "rumbleAssignment": null
+        }
+      ]
+    }
+  ],
+  "RedAssignments": [],
+  "BlueAssignments": [],
+  "GreenAssignments": [],
+  "SubProfile": null,
+  "SubName": null,
+  "RumbleDevices": [
+    true,
+    false,
+    false,
+    false
+  ]
+}
