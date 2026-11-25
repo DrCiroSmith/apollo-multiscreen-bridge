@@ -1035,6 +1035,32 @@ while ($true) {
     $linkTickCount++
     if ($linkTickCount -ge $LOG_TICKS_PER_LINK_POLL) {
         $linkTickCount = 0
+
+        # Self-heal any newly created WiinUPro WUP-005 (057E/0330) .pref files so autoConnect + XInput profile stay locked
+        try {
+            $wiinDir = Join-Path $env:APPDATA "WiinUPro"
+            $wupProfile = "C:\Users\roisa\OneDrive\Documents\ProController_profile.wup"
+            if ((Test-Path $wiinDir) -and (Test-Path $wupProfile)) {
+                $patchedAny = $false
+                foreach ($pf in (Get-ChildItem -Path $wiinDir -Filter "vid&0002057e_pid&0330#*.pref" -ErrorAction SilentlyContinue)) {
+                    $raw = [System.IO.File]::ReadAllText($pf.FullName)
+                    if ($raw -match '"autoConnect"\s*:\s*false' -or $raw -match '"defaultProfile"\s*:\s*null') {
+                        $obj = $raw | ConvertFrom-Json
+                        $obj.autoConnect = $true
+                        $obj.defaultProfile = $wupProfile
+                        if (-not $obj.nickname) { $obj.nickname = "WiiuPro" }
+                        if (-not $obj.icon) { $obj.icon = "ProController_black_24.png" }
+                        if (-not $obj.extensionProfiles -or $obj.extensionProfiles[0] -eq $null) {
+                            $obj.extensionProfiles = @("", $null, $null, $null, $null, $null)
+                        }
+                        [System.IO.File]::WriteAllText($pf.FullName, ($obj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+                        Log-Watcher "[WIINUPRO] Auto-healed new WUP-005 pref: $($pf.Name)"
+                        $patchedAny = $true
+                    }
+                }
+            }
+        } catch {}
+
         $currentLinkState = Get-WiredLinkState
 
         if ($currentLinkState -ne $lastLinkState) {

@@ -721,10 +721,56 @@ Write-Host "  [+] Apollo Dynamic Display Topology Watchdog active (PID: $($watch
 # Launch WiinUPro (Wii U Pro Controller -> Virtual Xbox 360 Bridge) if not already running
 $wiinUProBin = "C:\Program Files\WiinUPro\WiinUPro.exe"
 if (Test-Path $wiinUProBin) {
+    # Ensure any current 057E/0330 Bluetooth HID instance has autoConnect + default XInput profile configured
+    $wiinDir = Join-Path $env:APPDATA "WiinUPro"
+    $wupProfile = "C:\Users\roisa\OneDrive\Documents\ProController_profile.wup"
+    $prefsPath = Join-Path $wiinDir "prefs.config"
+    if ((Test-Path $wiinDir) -and (Test-Path $wupProfile)) {
+        try {
+            $presentHid = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '057E.*0330' -and $_.InstanceId -match '^HID\\' }
+            if ($presentHid) {
+                $prefsObj = $null
+                if (Test-Path $prefsPath) {
+                    $prefsObj = Get-Content $prefsPath -Raw | ConvertFrom-Json
+                }
+                $knownList = [System.Collections.Generic.List[string]]::new()
+                if ($prefsObj -and $prefsObj.KnownDevices) {
+                    foreach ($kd in $prefsObj.KnownDevices) { $knownList.Add($kd) }
+                }
+                foreach ($hd in $presentHid) {
+                    $devId = "\\?\" + $hd.InstanceId.ToLower().Replace('\', '#') + "#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                    if (-not $knownList.Contains($devId)) { $knownList.Add($devId) }
+                    if ($devId -match '(vid&[^#]+#[^#]+)#\{') {
+                        $prefFile = Join-Path $wiinDir ($Matches[1] + ".pref")
+                        $prefObj = [ordered]@{
+                            deviceId          = $devId
+                            defaultProfile    = $wupProfile
+                            nickname          = "WiiuPro"
+                            icon              = "ProController_black_24.png"
+                            autoConnect       = $true
+                            calibrationFiles  = @{}
+                            extensionProfiles = @("", $null, $null, $null, $null, $null)
+                        }
+                        [System.IO.File]::WriteAllText($prefFile, ($prefObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+                    }
+                }
+                if ($prefsObj) {
+                    $prefsObj.KnownDevices = $knownList.ToArray()
+                    $prefsObj.startMinimized = $true
+                    $prefsObj.minimizeToTray = $true
+                    $prefsObj.autoAddXInputDevices = $true
+                    $prefsObj.suppressConnectionLost = $true
+                    [System.IO.File]::WriteAllText($prefsPath, ($prefsObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+                }
+            }
+        } catch {}
+    }
+
     $runningWiinUPro = Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue
     if (-not $runningWiinUPro) {
         Write-Host "  [>] Launching WiinUPro Controller Bridge..." -ForegroundColor Cyan
-        $wiinStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
+        # Launch detached via WMI with SW_SHOWMINNOACTIVE (7) so it survives script exit AND fires WPF Window_Loaded -> HideWindow() + Refresh() + AutoConnect()
+        $wiinStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
         $wiinRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
             CommandLine               = "`"$wiinUProBin`""
             CurrentDirectory          = "C:\Program Files\WiinUPro"
