@@ -1,10 +1,14 @@
 # Apollo Multi-Screen Bridge - Sub-Second Health, Collision & Topology Self-Test
 [CmdletBinding()]
 param(
-    [string]$ProfilesPath = "$PSScriptRoot\..\config\profiles.json"
+    [string]$ProfilesPath = ""
 )
 
 $ErrorActionPreference = "Continue"
+
+if (-not $ProfilesPath) {
+    $ProfilesPath = Join-Path $PSScriptRoot "..\config\profiles.json"
+}
 
 if (-not (Test-Path $ProfilesPath)) {
     $ProfilesPath = "$PSScriptRoot\..\config\profiles.sample.json"
