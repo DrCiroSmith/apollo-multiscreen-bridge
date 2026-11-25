@@ -1,4 +1,4 @@
-# Apollo Lightweight DHCP Responder for Ethernet 2 (192.168.3.1)
+﻿# Apollo Lightweight DHCP Responder for Ethernet 2 (192.168.3.1)
 # Offers 192.168.3.2/24 to ANY DHCP client on the Ethernet 2 direct-wire subnet
 # Sends NO Option 3 (Router/Gateway) so Android does not blackhole internet on Windows 11 Home,
 # while keeping Ethernet for 192.168.3.0/24 subnet traffic.
@@ -17,10 +17,25 @@ $WIRED_ADAPTER = "Ethernet 2"
 $SUBNET_MASK   = [byte[]]@(255,255,255,0)
 $LEASE_SECS    = 86400           # 24 hours
 $LOG_FILE      = "C:\ApolloProject\dhcp_responder.log"
+$MAX_LOG_BYTES = 5242880         # 5 MB self-rotation cap
+
+function Rotate-DhcpLogIfNeeded {
+    try {
+        if (Test-Path $LOG_FILE) {
+            $fi = Get-Item $LOG_FILE -ErrorAction SilentlyContinue
+            if ($fi -and $fi.Length -gt $MAX_LOG_BYTES) {
+                $old = "$LOG_FILE.old"
+                if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $LOG_FILE -Destination $old -Force -ErrorAction Stop
+            }
+        }
+    } catch {}
+}
 
 function Write-DhcpLog([string]$msg) {
     $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] $msg"
     try {
+        Rotate-DhcpLogIfNeeded
         [System.IO.File]::AppendAllText($LOG_FILE, "$line`r`n", [System.Text.Encoding]::UTF8)
     } catch {}
 }

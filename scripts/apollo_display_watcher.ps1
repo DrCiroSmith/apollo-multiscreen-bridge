@@ -5,8 +5,24 @@ param()
 
 $ErrorActionPreference = "Continue"
 
-$logDir      = "C:\ApolloProject"
-$watcherLog  = Join-Path $logDir "display_watcher.log"
+$logDir         = "C:\ApolloProject"
+$watcherLog     = Join-Path $logDir "display_watcher.log"
+$MAX_LOG_BYTES  = 5MB
+
+function Rotate-LogIfNeeded([string]$Path, [long]$MaxBytes = 5242880) {
+    try {
+        if (Test-Path $Path) {
+            $fi = Get-Item $Path -ErrorAction SilentlyContinue
+            if ($fi -and $fi.Length -gt $MaxBytes) {
+                $oldPath = "$Path.old"
+                if (Test-Path $oldPath) { Remove-Item $oldPath -Force -ErrorAction SilentlyContinue }
+                Move-Item -LiteralPath $Path -Destination $oldPath -Force -ErrorAction Stop
+            }
+        }
+    } catch {}
+}
+
+Rotate-LogIfNeeded -Path $watcherLog -MaxBytes $MAX_LOG_BYTES
 
 # -- Wired-Failover Configuration -----------------------------------------------
 $WIRED_NIC_ALIAS        = "Ethernet 2"       # USB-C direct-link NIC
@@ -581,15 +597,20 @@ foreach ($wc in $watchedConfigs) {
     }
 }
 
-# -- Log-reader helper ----------------------------------------------------------
+# -- Log-reader helper (rotation/truncation safe) -------------------------------
 function Read-NewLogLines([hashtable]$wc) {
     $file = $wc.Log
-    if (-not (Test-Path $file)) { return @() }
-    $fi = Get-Item $file
-    if ($fi.Length -le $wc.LastPos) {
-        if ($fi.Length -lt $wc.LastPos) { $wc.LastPos = 0L }  # log rotated
+    if (-not (Test-Path $file)) {
+        $wc.LastPos = 0L
         return @()
     }
+    $fi = Get-Item $file -ErrorAction SilentlyContinue
+    if (-not $fi) { return @() }
+    if ($fi.Length -lt $wc.LastPos) {
+        $wc.LastPos = 0L  # log rotated or truncated; reset immediately and read new content
+        Log-Watcher "[$($wc.Name)] Log truncated/rotated (size=$($fi.Length)) -> reset offset to 0"
+    }
+    if ($fi.Length -le $wc.LastPos) { return @() }
     $lines = @()
     try {
         $fs = [System.IO.FileStream]::new($file, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -599,7 +620,9 @@ function Read-NewLogLines([hashtable]$wc) {
             while (-not $reader.EndOfStream) { $lines += $reader.ReadLine() }
             $wc.LastPos = $fs.Position
         } finally { $fs.Close() }
-    } catch {}
+    } catch {
+        Log-Watcher "[$($wc.Name)] Read-NewLogLines error: $_"
+    }
     return $lines
 }
 
@@ -1087,190 +1110,226 @@ function Reconcile-Displays {
     }
 }
 
+$script:logRotateTick = 0
+$dhcpLog = Join-Path $logDir "dhcp_responder.log"
+
 while ($true) {
     Start-Sleep -Milliseconds $LOG_POLL_MS
 
+    # Periodic log self-rotation (~every 5 minutes = 2000 ticks @ 150ms)
+    $script:logRotateTick++
+    if ($script:logRotateTick -ge 2000) {
+        $script:logRotateTick = 0
+        Rotate-LogIfNeeded -Path $watcherLog -MaxBytes $MAX_LOG_BYTES
+        Rotate-LogIfNeeded -Path $dhcpLog    -MaxBytes $MAX_LOG_BYTES
+    }
+
     # Guard: ensure at least one Sunshine is running
-    $sunshineProcs = Get-Process -Name "sunshine" -ErrorAction SilentlyContinue
-    if (-not $sunshineProcs) {
-        Log-Watcher "No Sunshine processes detected. Exiting watcher."
-        break
+    try {
+        $sunshineProcs = Get-Process -Name "sunshine" -ErrorAction SilentlyContinue
+        if (-not $sunshineProcs) {
+            Log-Watcher "No Sunshine processes detected. Exiting watcher."
+            break
+        }
+    } catch {
+        Log-Watcher "[LOOP-ERR] Sunshine process check failed: $_"
     }
 
     # -- Log scanning: per-instance stream state ------------------------------
-    foreach ($wc in $watchedConfigs) {
-        $lines = Read-NewLogLines $wc
-        foreach ($line in $lines) {
+    try {
+        foreach ($wc in $watchedConfigs) {
+            $lines = Read-NewLogLines $wc
+            foreach ($line in $lines) {
+                try {
+                    # CLIENT CONNECTED  ->  activate via SDC_TOPOLOGY_EXTEND immediately, map its TargetID, NEVER drop live streams
+                    if ($line -match "Display mode for client") {
+                        $otherIds = @()
+                        foreach ($kv in $instanceTargetIds.GetEnumerator()) {
+                            if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $otherIds += [uint32]$kv.Value }
+                        }
 
-            # CLIENT CONNECTED  ->  activate via SDC_TOPOLOGY_EXTEND immediately, map its TargetID, NEVER drop live streams
-            if ($line -match "Display mode for client") {
-                $otherIds = @()
-                foreach ($kv in $instanceTargetIds.GetEnumerator()) {
-                    if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $otherIds += [uint32]$kv.Value }
-                }
+                        $streaming[$wc.Name] = $true
+                        $script:connectGraceUntil = (Get-Date).AddSeconds(6)
+                        $instanceTargetIds.Remove($wc.Name)
 
-                $streaming[$wc.Name] = $true
-                $script:connectGraceUntil = (Get-Date).AddSeconds(6)
-                $instanceTargetIds.Remove($wc.Name)
+                        Log-Watcher "[$($wc.Name)] Client connected  ->  Applying SDC_TOPOLOGY_EXTEND immediately..."
+                        $extRes = [DisplayWatcherHelper]::ApplyExtend()
+                        Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
 
-                Log-Watcher "[$($wc.Name)] Client connected  ->  Applying SDC_TOPOLOGY_EXTEND immediately..."
-                $extRes = [DisplayWatcherHelper]::ApplyExtend()
-                Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
-
-                $mapped = $false
-                for ($tryIdx = 0; $tryIdx -lt 6; $tryIdx++) {
-                    Start-Sleep -Milliseconds 150
-                    if ($tryIdx -eq 2) {
-                        # Re-apply extend once ~300ms in, matching Sunshine SudoVDA virtual display enumeration timing
-                        $extRetry = [DisplayWatcherHelper]::ApplyExtend()
-                        Log-Watcher "[$($wc.Name)] ApplyExtend retry returned: $extRetry"
+                        $mapped = $false
+                        for ($tryIdx = 0; $tryIdx -lt 6; $tryIdx++) {
+                            Start-Sleep -Milliseconds 150
+                            if ($tryIdx -eq 2) {
+                                # Re-apply extend once ~300ms in, matching Sunshine SudoVDA virtual display enumeration timing
+                                $extRetry = [DisplayWatcherHelper]::ApplyExtend()
+                                Log-Watcher "[$($wc.Name)] ApplyExtend retry returned: $extRetry"
+                            }
+                            if (Sync-ClientTargetId -InstanceName $wc.Name -OtherIds ([uint32[]]$otherIds)) {
+                                $mapped = $true
+                                break
+                            }
+                        }
+                        if (-not $mapped) {
+                            Log-Watcher "[$($wc.Name)] TargetID not yet enumerated after 900ms; will map on 'Virtual Display created at'."
+                        }
+                        $postConnectCleanups[$wc.Name] = (Get-Date).AddSeconds(1)
                     }
-                    if (Sync-ClientTargetId -InstanceName $wc.Name -OtherIds ([uint32[]]$otherIds)) {
-                        $mapped = $true
-                        break
+
+                    # VIRTUAL DISPLAY CREATED  ->  guarantee it is extended to Windows desktop & capture its TargetID
+                    if ($line -match "Virtual Display created at") {
+                        if ($streaming[$wc.Name] -and (-not $instanceTargetIds.ContainsKey($wc.Name))) {
+                            $otherIds = @()
+                            foreach ($kv in $instanceTargetIds.GetEnumerator()) {
+                                if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $otherIds += [uint32]$kv.Value }
+                            }
+                            $extVdd = [DisplayWatcherHelper]::ApplyExtend()
+                            Log-Watcher "[$($wc.Name)] Virtual Display created  ->  ApplyExtend returned: $extVdd"
+                            Start-Sleep -Milliseconds 150
+                            [void](Sync-ClientTargetId -InstanceName $wc.Name -OtherIds ([uint32[]]$otherIds))
+                        }
                     }
-                }
-                if (-not $mapped) {
-                    Log-Watcher "[$($wc.Name)] TargetID not yet enumerated after 900ms; will map on 'Virtual Display created at'."
-                }
-                $postConnectCleanups[$wc.Name] = (Get-Date).AddSeconds(1)
-            }
 
-            # VIRTUAL DISPLAY CREATED  ->  guarantee it is extended to Windows desktop & capture its TargetID
-            if ($line -match "Virtual Display created at") {
-                if ($streaming[$wc.Name] -and (-not $instanceTargetIds.ContainsKey($wc.Name))) {
-                    $otherIds = @()
-                    foreach ($kv in $instanceTargetIds.GetEnumerator()) {
-                        if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $otherIds += [uint32]$kv.Value }
+                    # STARTUP PROBE: when Sunshine creates a probe head for NVENC initialization
+                    if ($line -match "Creating a temporary virtual display to probe") {
+                        Log-Watcher "[$($wc.Name)] Startup probe detected  ->  Applying SDC_TOPOLOGY_EXTEND..."
+                        $extRes = [DisplayWatcherHelper]::ApplyExtend()
+                        Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
+                        $script:probeActive = $true
+                        $script:probeUntil = (Get-Date).AddSeconds(8)
                     }
-                    $extVdd = [DisplayWatcherHelper]::ApplyExtend()
-                    Log-Watcher "[$($wc.Name)] Virtual Display created  ->  ApplyExtend returned: $extVdd"
-                    Start-Sleep -Milliseconds 150
-                    [void](Sync-ClientTargetId -InstanceName $wc.Name -OtherIds ([uint32[]]$otherIds))
-                }
-            }
 
-            # STARTUP PROBE: when Sunshine creates a probe head for NVENC initialization
-            if ($line -match "Creating a temporary virtual display to probe") {
-                Log-Watcher "[$($wc.Name)] Startup probe detected  ->  Applying SDC_TOPOLOGY_EXTEND..."
-                $extRes = [DisplayWatcherHelper]::ApplyExtend()
-                Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
-                $script:probeActive = $true
-                $script:probeUntil = (Get-Date).AddSeconds(8)
-            }
-
-            # NVENC probe complete: deactivate ONLY 800x600 probe targets (never touch live client displays)
-            if ($line -match "Found H\.264 encoder") {
-                if ($script:probeActive) {
-                    Log-Watcher "[$($wc.Name)] NVENC confirmed  ->  Deactivating probe targets..."
-                    $protected = Get-ProtectedTargetIds
-                    $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
-                    Log-Watcher "[$($wc.Name)] DeactivateProbeTargets returned: $probeRes"
-                    $script:probeActive = $false
-                    $script:probeUntil = [DateTime]::MinValue
-                }
-            }
-
-            # CLIENT DISCONNECTED  ->  update per-instance state & keep remaining live streams intact
-            if ($line -match "Virtual [Dd]isplay removed successfully|Stopping stream|CLIENT DISCONNECTED") {
-                Log-Watcher "[$($wc.Name)] Stream session ended."
-                $streaming[$wc.Name] = $false
-                $postConnectCleanups.Remove($wc.Name)
-
-                $tid = $instanceTargetIds[$wc.Name]
-                $instanceTargetIds.Remove($wc.Name)
-
-                $remaining = Get-ProtectedTargetIds
-                if (($streaming.Values -contains $true) -and $remaining.Count -gt 0) {
-                    if ($tid -gt 0) {
-                        $res2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($remaining)
-                        Log-Watcher "  [TOPOLOGY] Deactivated TargetID $tid; kept remaining active targets: $($remaining -join ', ') (res=$res2)"
+                    # NVENC probe complete: deactivate ONLY 800x600 probe targets (never touch live client displays)
+                    if ($line -match "Found H\.264 encoder") {
+                        if ($script:probeActive) {
+                            Log-Watcher "[$($wc.Name)] NVENC confirmed  ->  Deactivating probe targets..."
+                            $protected = Get-ProtectedTargetIds
+                            $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
+                            Log-Watcher "[$($wc.Name)] DeactivateProbeTargets returned: $probeRes"
+                            $script:probeActive = $false
+                            $script:probeUntil = [DateTime]::MinValue
+                        }
                     }
-                } else {
-                    # Wait briefly in case of immediate reconnect, then collapse to internal if idle
-                    Start-Sleep -Milliseconds 1200
-                    $anyStillStreaming = $streaming.Values -contains $true
-                    if (-not $anyStillStreaming) {
-                        $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
-                        Log-Watcher "No active streaming clients remaining (active displays: $curActive)  ->  Collapsing to internal."
-                        $intRes = [DisplayWatcherHelper]::ApplyInternal()
-                        Log-Watcher "ApplyInternal returned: $intRes"
-                    } else {
-                        $activeNames = ($streaming.GetEnumerator() | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Key }) -join ", "
-                        Log-Watcher "[$($wc.Name)] Disconnected but other instance(s) still streaming ($activeNames)."
+
+                    # CLIENT DISCONNECTED  ->  update per-instance state & keep remaining live streams intact
+                    if ($line -match "Virtual [Dd]isplay removed successfully|Stopping stream|CLIENT DISCONNECTED") {
+                        Log-Watcher "[$($wc.Name)] Stream session ended."
+                        $streaming[$wc.Name] = $false
+                        $postConnectCleanups.Remove($wc.Name)
+
+                        $tid = $instanceTargetIds[$wc.Name]
+                        $instanceTargetIds.Remove($wc.Name)
+
+                        $remaining = Get-ProtectedTargetIds
+                        if (($streaming.Values -contains $true) -and $remaining.Count -gt 0) {
+                            if ($tid -gt 0) {
+                                $res2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($remaining)
+                                Log-Watcher "  [TOPOLOGY] Deactivated TargetID $tid; kept remaining active targets: $($remaining -join ', ') (res=$res2)"
+                            }
+                        } else {
+                            # Wait briefly in case of immediate reconnect, then collapse to internal if idle
+                            Start-Sleep -Milliseconds 1200
+                            $anyStillStreaming = $streaming.Values -contains $true
+                            if (-not $anyStillStreaming) {
+                                $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
+                                Log-Watcher "No active streaming clients remaining (active displays: $curActive)  ->  Collapsing to internal."
+                                $intRes = [DisplayWatcherHelper]::ApplyInternal()
+                                Log-Watcher "ApplyInternal returned: $intRes"
+                            } else {
+                                $activeNames = ($streaming.GetEnumerator() | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Key }) -join ", "
+                                Log-Watcher "[$($wc.Name)] Disconnected but other instance(s) still streaming ($activeNames)."
+                            }
+                        }
+                    }
+                } catch {
+                    Log-Watcher "[LOG-EVENT-ERR] ($($wc.Name)): $_"
+                }
+            }
+        }
+    } catch {
+        Log-Watcher "[LOG-SCAN-ERR] $_"
+    }
+
+    # Deferred 1s post-connect cleanup & probe timeout
+    try {
+        if ($postConnectCleanups.Count -gt 0) {
+            $nowCleanup = Get-Date
+            foreach ($cname in @($postConnectCleanups.Keys)) {
+                if ($nowCleanup -ge $postConnectCleanups[$cname]) {
+                    $postConnectCleanups.Remove($cname)
+                    if ($nowCleanup -gt $script:probeUntil) {
+                        $protected = Get-ProtectedTargetIds
+                        $pRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
+                        Log-Watcher "[$cname] Post-connect 1s sweep DeactivateProbeTargets returned: $pRes (protected=$($protected -join ','))"
                     }
                 }
             }
         }
-    }
 
-    # Deferred 1s post-connect cleanup: sweep any orphaned 800x600 probe & verify active count
-    if ($postConnectCleanups.Count -gt 0) {
-        $nowCleanup = Get-Date
-        foreach ($cname in @($postConnectCleanups.Keys)) {
-            if ($nowCleanup -ge $postConnectCleanups[$cname]) {
-                $postConnectCleanups.Remove($cname)
-                if ($nowCleanup -gt $script:probeUntil) {
-                    $protected = Get-ProtectedTargetIds
-                    $pRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
-                    Log-Watcher "[$cname] Post-connect 1s sweep DeactivateProbeTargets returned: $pRes (protected=$($protected -join ','))"
-                }
-            }
+        if ($script:probeActive -and (Get-Date) -gt $script:probeUntil) {
+            Log-Watcher "[PROBE] Timeout expired  ->  Deactivating probe targets..."
+            $protected = Get-ProtectedTargetIds
+            $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
+            Log-Watcher "[PROBE] DeactivateProbeTargets returned: $probeRes"
+            $script:probeActive = $false
+            $script:probeUntil = [DateTime]::MinValue
         }
+    } catch {
+        Log-Watcher "[PROBE-CLEANUP-ERR] $_"
     }
 
-    # Probe timeout: deactivate 800x600 probe targets after 8 seconds
-    if ($script:probeActive -and (Get-Date) -gt $script:probeUntil) {
-        Log-Watcher "[PROBE] Timeout expired  ->  Deactivating probe targets..."
-        $protected = Get-ProtectedTargetIds
-        $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
-        Log-Watcher "[PROBE] DeactivateProbeTargets returned: $probeRes"
-        $script:probeActive = $false
-        $script:probeUntil = [DateTime]::MinValue
+    # Strict Display-to-Stream Reconciler: enforce Active Displays == 1 + streaming count (throttled 10s)
+    try {
+        if (-not $script:firstRun) {
+            Reconcile-Displays
+        }
+        $script:firstRun = $false
+    } catch {
+        Log-Watcher "[RECONCILE-LOOP-ERR] $_"
     }
-
-    # Strict Display-to-Stream Reconciler: enforce Active Displays == 1 + streaming count
-    if (-not $script:firstRun) {
-        Reconcile-Displays
-    }
-    $script:firstRun = $false
-
 
     # -- WUP-005 Bluetooth Auto-Resync (every ~300ms, <5ms cfgmgr32 check) ----
-    $script:wupTickCount++
-    if ($script:wupTickCount -ge 2) {
-        $script:wupTickCount = 0
-        $wupNow = [WupSyncHelper]::IsWupConnected()
-        if ($wupNow -and -not $script:lastWupConnected) {
-            $script:lastWupConnected = $true
-            Resync-WiinUPro -Reason "Bluetooth False -> True"
-        } elseif (-not $wupNow -and $script:lastWupConnected) {
-            $script:lastWupConnected = $false
-            Log-Watcher "[WUP-005] Bluetooth controller turned OFF / disconnected (True -> False)"
-        } elseif ($wupNow -and -not (Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)) {
-            Resync-WiinUPro -Reason "Connected but WiinUPro not running"
+    try {
+        $script:wupTickCount++
+        if ($script:wupTickCount -ge 2) {
+            $script:wupTickCount = 0
+            $wupNow = [WupSyncHelper]::IsWupConnected()
+            if ($wupNow -and -not $script:lastWupConnected) {
+                $script:lastWupConnected = $true
+                Resync-WiinUPro -Reason "Bluetooth False -> True"
+            } elseif (-not $wupNow -and $script:lastWupConnected) {
+                $script:lastWupConnected = $false
+                Log-Watcher "[WUP-005] Bluetooth controller turned OFF / disconnected (True -> False)"
+            } elseif ($wupNow -and -not (Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)) {
+                Resync-WiinUPro -Reason "Connected but WiinUPro not running"
+            }
         }
+    } catch {
+        Log-Watcher "[WUP-LOOP-ERR] $_"
     }
 
     # -- Link-Aware Sensing: poll USB-C NIC state every $LINK_POLL_MS ms ------
-    $linkTickCount++
-    if ($linkTickCount -ge $LOG_TICKS_PER_LINK_POLL) {
-        $linkTickCount = 0
-        Ensure-WupPrefsSeeded
+    try {
+        $linkTickCount++
+        if ($linkTickCount -ge $LOG_TICKS_PER_LINK_POLL) {
+            $linkTickCount = 0
+            Ensure-WupPrefsSeeded
 
-        $currentLinkState = Get-WiredLinkState
+            $currentLinkState = Get-WiredLinkState
 
-        if ($currentLinkState -ne $lastLinkState) {
-            Log-Watcher "[LINK] Ethernet 2 state changed: '$lastLinkState'  ->  '$currentLinkState'"
+            if ($currentLinkState -ne $lastLinkState) {
+                Log-Watcher "[LINK] Ethernet 2 state changed: '$lastLinkState'  ->  '$currentLinkState'"
 
-            if ($currentLinkState -eq "Up") {
-                Handle-WiredPlugIn
-            } elseif ($lastLinkState -eq "Up") {
-                # Transition away from Up = cable pulled or NIC disappeared
-                Handle-WiredUnplug
+                if ($currentLinkState -eq "Up") {
+                    Handle-WiredPlugIn
+                } elseif ($lastLinkState -eq "Up") {
+                    # Transition away from Up = cable pulled or NIC disappeared
+                    Handle-WiredUnplug
+                }
+
+                $lastLinkState = $currentLinkState
             }
-
-            $lastLinkState = $currentLinkState
         }
+    } catch {
+        Log-Watcher "[LINK-LOOP-ERR] $_"
     }
 }
