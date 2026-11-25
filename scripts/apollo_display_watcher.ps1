@@ -244,6 +244,214 @@ if (-not ([System.Management.Automation.PSTypeName]'DisplayWatcherHelper').Type)
     Add-Type -TypeDefinition $helperCode -ErrorAction SilentlyContinue
 }
 
+$wupHelperCode = @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public class WupSyncHelper {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DEVPROPKEY {
+        public Guid fmtid;
+        public uint pid;
+    }
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    public static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    public static extern int CM_Get_DevNode_PropertyW(uint dnDevInst, ref DEVPROPKEY PropertyKey, out uint PropertyType, byte[] PropertyBuffer, ref uint PropertyBufferSize, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    public static extern int CM_Get_Device_ID_List_SizeW(out uint pulLen, string pszFilter, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    public static extern int CM_Get_Device_ID_ListW(string pszFilter, char[] Buffer, uint BufferLen, uint ulFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetThreadDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    public static bool IsWupConnected() {
+        try {
+            uint len = 0;
+            if (CM_Get_Device_ID_List_SizeW(out len, "BTHENUM", 0x00000101) != 0 || len == 0) return false;
+            var buf = new char[len];
+            if (CM_Get_Device_ID_ListW("BTHENUM", buf, len, 0x00000101) != 0) return false;
+            string all = new string(buf);
+            string[] ids = all.Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
+
+            var keyConn = new DEVPROPKEY { fmtid = new Guid("83DA6326-97A6-4088-9453-A1923F573B29"), pid = 15 };
+            var keyName = new DEVPROPKEY { fmtid = new Guid("B725F130-47EF-101A-A5F1-02608C9EEBAC"), pid = 10 };
+
+            foreach (string id in ids) {
+                if (id.IndexOf("DEV_", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                uint devInst = 0;
+                if (CM_Locate_DevNodeW(out devInst, id, 0) != 0) continue;
+
+                uint pType = 0, sz = 512;
+                byte[] nBuf = new byte[sz];
+                if (CM_Get_DevNode_PropertyW(devInst, ref keyName, out pType, nBuf, ref sz, 0) == 0 && sz > 2) {
+                    string name = Encoding.Unicode.GetString(nBuf, 0, (int)sz - 2);
+                    if (name.IndexOf("Nintendo RVL", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        uint cType = 0, cSz = 4;
+                        byte[] cBuf = new byte[4];
+                        if (CM_Get_DevNode_PropertyW(devInst, ref keyConn, out cType, cBuf, ref cSz, 0) == 0 && cSz >= 1) {
+                            if (cBuf[0] != 0) return true;
+                        }
+                    }
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    public static void CloseProcessGraceful(uint targetPid) {
+        Thread t = new Thread(() => {
+            IntPtr hDesk = OpenDesktop("Default", 0, false, 0x01FF);
+            if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+            EnumWindows((hWnd, lParam) => {
+                uint pid; GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == targetPid) {
+                    var cls = new StringBuilder(256);
+                    GetClassName(hWnd, cls, 256);
+                    if (cls.ToString().StartsWith("HwndWrapper")) {
+                        PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+        });
+        t.Start();
+        t.Join();
+    }
+}
+"@
+
+if (-not ([System.Management.Automation.PSTypeName]'WupSyncHelper').Type) {
+    Add-Type -TypeDefinition $wupHelperCode -ErrorAction SilentlyContinue
+}
+
+function Ensure-WupPrefsSeeded {
+    try {
+        $wiinDir = Join-Path $env:APPDATA "WiinUPro"
+        $wupProfile = "C:\Users\roisa\OneDrive\Documents\ProController_profile.wup"
+        if (-not ((Test-Path $wiinDir) -and (Test-Path $wupProfile))) { return }
+
+        $prefsPath = Join-Path $wiinDir "prefs.config"
+        $prefsChanged = $false
+        $prefsObj = $null
+        if (Test-Path $prefsPath) {
+            try { $prefsObj = Get-Content $prefsPath -Raw | ConvertFrom-Json } catch {}
+        }
+        $knownList = [System.Collections.Generic.List[string]]::new()
+        if ($prefsObj -and $prefsObj.KnownDevices) {
+            foreach ($kd in $prefsObj.KnownDevices) { $knownList.Add($kd) }
+        }
+
+        foreach ($hd in (Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '057E.*0330' -and $_.InstanceId -match '^HID\\' })) {
+            $devId = "\\?\" + $hd.InstanceId.ToLower().Replace('\', '#') + "#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            if (-not $knownList.Contains($devId)) {
+                $knownList.Add($devId)
+                $prefsChanged = $true
+            }
+            if ($devId -match '(vid&[^#]+#[^#]+)#\{') {
+                $prefFile = Join-Path $wiinDir ($Matches[1] + ".pref")
+                $needWrite = -not (Test-Path $prefFile)
+                if (-not $needWrite) {
+                    $raw = [System.IO.File]::ReadAllText($prefFile)
+                    if ($raw -match '"autoConnect"\s*:\s*false' -or $raw -match '"defaultProfile"\s*:\s*null') { $needWrite = $true }
+                }
+                if ($needWrite) {
+                    $prefObj = [ordered]@{
+                        deviceId          = $devId
+                        defaultProfile    = $wupProfile
+                        nickname          = "WiiuPro"
+                        icon              = "ProController_black_24.png"
+                        autoConnect       = $true
+                        calibrationFiles  = @{}
+                        extensionProfiles = @("", $null, $null, $null, $null, $null)
+                    }
+                    [System.IO.File]::WriteAllText($prefFile, ($prefObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+                    Log-Watcher "[WIINUPRO] Seeded/healed WUP-005 pref: $($Matches[1]).pref"
+                }
+            }
+        }
+
+        if ($prefsObj -and $prefsChanged) {
+            $prefsObj.KnownDevices = $knownList.ToArray()
+            [System.IO.File]::WriteAllText($prefsPath, ($prefsObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+        }
+    } catch {
+        Log-Watcher "[WIINUPRO-ERR] Ensure-WupPrefsSeeded: $_"
+    }
+}
+
+function Resync-WiinUPro {
+    param([string]$Reason = "reconnect")
+    $wiinExe = "C:\Program Files\WiinUPro\WiinUPro.exe"
+    if (-not (Test-Path $wiinExe)) { return }
+
+    Log-Watcher "[WUP-005] Triggering WiinUPro auto-sync ($Reason)..."
+    $running = @(Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)
+    foreach ($wp in $running) {
+        try {
+            [WupSyncHelper]::CloseProcessGraceful([uint32]$wp.Id)
+            $deadline = (Get-Date).AddMilliseconds(2500)
+            while ((Get-Date) -lt $deadline) {
+                if (-not (Get-Process -Id $wp.Id -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (Get-Process -Id $wp.Id -ErrorAction SilentlyContinue) {
+                Stop-Process -Id $wp.Id -Force -ErrorAction SilentlyContinue
+                Log-Watcher "  [WUP-005] Forced stop fallback for PID $($wp.Id)"
+            } else {
+                Log-Watcher "  [WUP-005] Gracefully closed WiinUPro PID $($wp.Id) (ScpVBus slot released)"
+            }
+        } catch {}
+    }
+
+    Ensure-WupPrefsSeeded
+    Start-Sleep -Milliseconds 300
+
+    try {
+        $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
+        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine               = "`"$wiinExe`""
+            CurrentDirectory          = "C:\Program Files\WiinUPro"
+            ProcessStartupInformation = $si
+        }
+        Log-Watcher "  [WUP-005] Relaunched WiinUPro PID=$($r.ProcessId) ReturnValue=$($r.ReturnValue)"
+    } catch {
+        Log-Watcher "  [WUP-005-ERR] Relaunch failed: $_"
+    }
+}
+
+$script:lastWupConnected = [WupSyncHelper]::IsWupConnected()
+$script:wupTickCount = 0
+Log-Watcher "[WUP-005] Initial Bluetooth state: Connected=$($script:lastWupConnected)"
+
 # -- Watched log files & per-instance state -------------------------------------
 $watchedConfigs = @(
     @{ Name = "Apollo-iPad Wired"; Log = "C:\ApolloProject\Apollo\config\sunshine.log";  LastPos = 0L },
@@ -1031,35 +1239,27 @@ while ($true) {
     $script:firstRun = $false
 
 
+    # -- WUP-005 Bluetooth Auto-Resync (every ~300ms, <5ms cfgmgr32 check) ----
+    $script:wupTickCount++
+    if ($script:wupTickCount -ge 2) {
+        $script:wupTickCount = 0
+        $wupNow = [WupSyncHelper]::IsWupConnected()
+        if ($wupNow -and -not $script:lastWupConnected) {
+            $script:lastWupConnected = $true
+            Resync-WiinUPro -Reason "Bluetooth False -> True"
+        } elseif (-not $wupNow -and $script:lastWupConnected) {
+            $script:lastWupConnected = $false
+            Log-Watcher "[WUP-005] Bluetooth controller turned OFF / disconnected (True -> False)"
+        } elseif ($wupNow -and -not (Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)) {
+            Resync-WiinUPro -Reason "Connected but WiinUPro not running"
+        }
+    }
+
     # -- Link-Aware Sensing: poll USB-C NIC state every $LINK_POLL_MS ms ------
     $linkTickCount++
     if ($linkTickCount -ge $LOG_TICKS_PER_LINK_POLL) {
         $linkTickCount = 0
-
-        # Self-heal any newly created WiinUPro WUP-005 (057E/0330) .pref files so autoConnect + XInput profile stay locked
-        try {
-            $wiinDir = Join-Path $env:APPDATA "WiinUPro"
-            $wupProfile = "C:\Users\roisa\OneDrive\Documents\ProController_profile.wup"
-            if ((Test-Path $wiinDir) -and (Test-Path $wupProfile)) {
-                $patchedAny = $false
-                foreach ($pf in (Get-ChildItem -Path $wiinDir -Filter "vid&0002057e_pid&0330#*.pref" -ErrorAction SilentlyContinue)) {
-                    $raw = [System.IO.File]::ReadAllText($pf.FullName)
-                    if ($raw -match '"autoConnect"\s*:\s*false' -or $raw -match '"defaultProfile"\s*:\s*null') {
-                        $obj = $raw | ConvertFrom-Json
-                        $obj.autoConnect = $true
-                        $obj.defaultProfile = $wupProfile
-                        if (-not $obj.nickname) { $obj.nickname = "WiiuPro" }
-                        if (-not $obj.icon) { $obj.icon = "ProController_black_24.png" }
-                        if (-not $obj.extensionProfiles -or $obj.extensionProfiles[0] -eq $null) {
-                            $obj.extensionProfiles = @("", $null, $null, $null, $null, $null)
-                        }
-                        [System.IO.File]::WriteAllText($pf.FullName, ($obj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
-                        Log-Watcher "[WIINUPRO] Auto-healed new WUP-005 pref: $($pf.Name)"
-                        $patchedAny = $true
-                    }
-                }
-            }
-        } catch {}
+        Ensure-WupPrefsSeeded
 
         $currentLinkState = Get-WiredLinkState
 
