@@ -903,7 +903,7 @@ function Reconcile-Displays {
         foreach ($tid in $instanceTargetIds.Values) { if ($tid -gt 0) { $keepTargetIds += $tid } }
 
         # Apply targeted config: keep only physical displays + streaming instances' targets
-        $arr = [uint[]]@($keepTargetIds)
+        $arr = [uint32[]]@($keepTargetIds)
         $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
         Log-Watcher "[RECONCILER] ApplyTargetsForStreaming returned: $res"
     } catch {
@@ -939,7 +939,7 @@ while ($true) {
                     $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets()
                     Log-Watcher "[$($wc.Name)] DeactivateProbeTargets returned: $probeRes"
                     # Apply targeted config: keep physical + streaming instances' targets only
-                    $arr = [uint[]]@($instanceTargetIds.Values | Where-Object { $_ -gt 0 })
+                    $arr = [uint32[]]@($instanceTargetIds.Values | Where-Object { $_ -gt 0 })
                     $extRes2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
                     Log-Watcher "[$($wc.Name)] ActivateTargetsForStreaming returned: $extRes2"
                     # Force reconciler immediately (bypass throttle)
@@ -978,7 +978,7 @@ while ($true) {
                 if ($tid -gt 0) {
                     Log-Watcher "  [TOPOLOGY] Deactivating SudoVDA TargetID $tid for $($wc.Name)..."
                     # Deactivate just this one target
-                    $keep = [uint[]]@()
+                    $keep = [uint32[]]@()
                     $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($keep)
                     # Now reactivate remaining streaming instances' targets
                     $remaining = @()
@@ -986,7 +986,7 @@ while ($true) {
                         if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $remaining += $kv.Value }
                     }
                     if ($remaining.Count -gt 0) {
-                        $arr = [uint[]]@($remaining)
+                        $arr = [uint32[]]@($remaining)
                         $res2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
                         Log-Watcher "  [TOPOLOGY] Reactivated remaining targets: $($remaining -join ', ')"
                     }
