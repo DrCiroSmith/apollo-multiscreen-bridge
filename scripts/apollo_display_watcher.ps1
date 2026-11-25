@@ -14,12 +14,6 @@ $WIRED_METRIC_ACTIVE    = 2                  # Metric when USB-C docked
 $WIRED_METRIC_INACTIVE  = 999               # Effectively disabled when absent
 $WIFI_METRIC_DOCKED     = 50               # Wi-Fi deprioritised while wired
 $WIFI_METRIC_ROAMING    = 30              # Wi-Fi normal when undocked
-$ROAM_TCP_RULE          = "Apollo Roam Gating (Wired Active Block TCP)"
-$ROAM_UDP_RULE          = "Apollo Roam Gating (Wired Active Block UDP)"
-$WIRED_BLOCK_TCP_RULE   = "Apollo-iPad Wired Block on Wi-Fi TCP"
-$WIRED_BLOCK_UDP_RULE   = "Apollo-iPad Wired Block on Wi-Fi UDP"
-$CONFIG_WIRED_CFG       = "config\sunshine.conf"   # Relative to Apollo dir
-$CONFIG_ROAM_CFG        = "config3\sunshine.conf"
 $SUNSHINE_DIR           = "C:\ApolloProject\Apollo"
 $SUNSHINE_BIN           = "C:\ApolloProject\Apollo\sunshine.exe"
 $LINK_POLL_MS           = 2000             # How often to poll NIC link state
@@ -81,7 +75,14 @@ public class DisplayWatcherHelper {
     public struct DISPLAYCONFIG_PATH_INFO { public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo; public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo; public uint flags; }
 
     [StructLayout(LayoutKind.Explicit, Size = 64)]
-    public struct DISPLAYCONFIG_MODE_INFO { [FieldOffset(0)] public uint infoType; [FieldOffset(4)] public uint id; [FieldOffset(8)] public LUID adapterId; }
+    public struct DISPLAYCONFIG_MODE_INFO { [FieldOffset(0)] public uint infoType; [FieldOffset(4)] public uint id; [FieldOffset(8)] public LUID adapterId; [FieldOffset(16)] public uint width; [FieldOffset(20)] public uint height; }
+
+    public struct SudoTargetInfo {
+        public uint TargetId;
+        public uint Width;
+        public uint Height;
+        public string Friendly;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct DISPLAYCONFIG_DEVICE_INFO_HEADER { public uint type; public uint size; public long adapterId; public uint id; }
@@ -116,7 +117,40 @@ public class DisplayWatcherHelper {
         return result;
     }
 
+    public static SudoTargetInfo[] GetActiveSudoTargets() {
+        var list = new System.Collections.Generic.List<SudoTargetInfo>();
+        try {
+            uint numPaths = 0, numModes = 0;
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, out numPaths, out numModes);
+            if (numPaths == 0) return list.ToArray();
+            var activePaths = new DISPLAYCONFIG_PATH_INFO[numPaths];
+            var activeModes = new DISPLAYCONFIG_MODE_INFO[numModes];
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero) != 0) return list.ToArray();
+            foreach (var path in activePaths) {
+                if ((path.flags & 0x00000001) == 0 || path.targetInfo.id >= 10000) continue;
+                uint w = 0, h = 0;
+                uint sIdx = path.sourceInfo.modeInfoIdx;
+                if (sIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && sIdx < numModes && activeModes[sIdx].infoType == 1) {
+                    w = activeModes[sIdx].width;
+                    h = activeModes[sIdx].height;
+                }
+                var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                tName.header.type = 2;
+                tName.header.size = (uint)Marshal.SizeOf(tName);
+                tName.header.adapterId = ((long)path.targetInfo.adapterId.HighPart << 32) | (uint)path.targetInfo.adapterId.LowPart;
+                tName.header.id = path.targetInfo.id;
+                DisplayConfigGetDeviceInfo(ref tName);
+                list.Add(new SudoTargetInfo { TargetId = path.targetInfo.id, Width = w, Height = h, Friendly = tName.monitorFriendlyDeviceName ?? "" });
+            }
+        } catch {}
+        return list.ToArray();
+    }
+
     public static int DeactivateProbeTargets() {
+        return DeactivateProbeTargets(new uint[0]);
+    }
+
+    public static int DeactivateProbeTargets(uint[] protectedTargetIds) {
         int result = -1;
         Thread t = new Thread(() => {
             IntPtr hDefault = OpenDesktop("Default", 0, false, DESKTOP_ALL);
@@ -131,41 +165,50 @@ public class DisplayWatcherHelper {
             int res = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref numPaths, activePaths, ref numModes, activeModes, IntPtr.Zero);
             if (res != 0) { if (hDefault != IntPtr.Zero) CloseDesktop(hDefault); result = res; return; }
 
-            var keepSet = new System.Collections.Generic.HashSet<uint>();
+            var protectedSet = new System.Collections.Generic.HashSet<uint>(protectedTargetIds ?? new uint[0]);
+            var finalPaths = new System.Collections.Generic.List<DISPLAYCONFIG_PATH_INFO>();
+            int deactivated = 0;
+
             foreach (var path in activePaths) {
                 uint targetId = path.targetInfo.id;
                 bool isPhysical = targetId >= 10000;
-                if (isPhysical) {
-                    keepSet.Add(targetId);
-                } else {
-                    var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
-                    tName.header.type = 2;
-                    tName.header.size = (uint)Marshal.SizeOf(tName);
-                    tName.header.adapterId = ((long)path.targetInfo.adapterId.HighPart << 32) | (uint)path.targetInfo.adapterId.LowPart;
-                    tName.header.id = targetId;
-                    int derr = DisplayConfigGetDeviceInfo(ref tName);
-                    string friendly = tName.monitorFriendlyDeviceName ?? "";
-                    bool isProbe = friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                   friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!isProbe) {
-                        keepSet.Add(targetId);
-                    }
-                }
-            }
-
-            var finalPaths = new System.Collections.Generic.List<DISPLAYCONFIG_PATH_INFO>();
-            foreach (var path in activePaths) {
-                uint targetId = path.targetInfo.id;
-                if (keepSet.Contains(targetId)) {
+                if (isPhysical || protectedSet.Contains(targetId)) {
                     finalPaths.Add(path);
-                } else {
+                    continue;
+                }
+
+                uint w = 0, h = 0;
+                uint sIdx = path.sourceInfo.modeInfoIdx;
+                if (sIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && sIdx < numModes && activeModes[sIdx].infoType == 1) {
+                    w = activeModes[sIdx].width;
+                    h = activeModes[sIdx].height;
+                }
+                var tName = new DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                tName.header.type = 2;
+                tName.header.size = (uint)Marshal.SizeOf(tName);
+                tName.header.adapterId = ((long)path.targetInfo.adapterId.HighPart << 32) | (uint)path.targetInfo.adapterId.LowPart;
+                tName.header.id = targetId;
+                DisplayConfigGetDeviceInfo(ref tName);
+                string friendly = tName.monitorFriendlyDeviceName ?? "";
+
+                // Only deactivate genuine 800x600 SudoMakerVDD startup probe / ghost heads (or explicit "Probe" targets), NEVER client displays
+                bool is800x600Sudo = (w == 800 && h == 600) && (friendly.Length == 0 || friendly.IndexOf("SudoMakerVDD", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool isNamedProbe = friendly.IndexOf("Probe", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (is800x600Sudo || isNamedProbe) {
                     var modifiedPath = path;
                     modifiedPath.flags = modifiedPath.flags & ~(uint)0x00000001;
                     finalPaths.Add(modifiedPath);
+                    deactivated++;
+                } else {
+                    finalPaths.Add(path);
                 }
             }
 
-            result = SetDisplayConfig((uint)finalPaths.Count, finalPaths.ToArray(), numModes, activeModes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            if (deactivated == 0) {
+                result = 0;
+            } else {
+                result = SetDisplayConfig((uint)finalPaths.Count, finalPaths.ToArray(), numModes, activeModes, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+            }
             if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
         });
         t.SetApartmentState(ApartmentState.STA); t.Start(); t.Join();
@@ -454,25 +497,24 @@ Log-Watcher "[WUP-005] Initial Bluetooth state: Connected=$($script:lastWupConne
 
 # -- Watched log files & per-instance state -------------------------------------
 $watchedConfigs = @(
-    @{ Name = "Apollo-iPad Wired"; Log = "C:\ApolloProject\Apollo\config\sunshine.log";  LastPos = 0L },
-    @{ Name = "Apollo-iMac";       Log = "C:\ApolloProject\Apollo\config2\sunshine.log"; LastPos = 0L },
-    @{ Name = "Apollo-iPad Roam";  Log = "C:\ApolloProject\Apollo\config3\sunshine.log"; LastPos = 0L }
+    @{ Name = "Apollo-iMac";   Log = "C:\ApolloProject\Apollo\config2\sunshine.log"; LastPos = 0L },
+    @{ Name = "Apollo-Xiaomi"; Log = "C:\ApolloProject\Apollo\config3\sunshine.log"; LastPos = 0L }
 )
 
 # Per-instance streaming state: $true = client actively streaming
 $streaming = @{
-    "Apollo-iPad Wired" = $false
-    "Apollo-iMac"       = $false
-    "Apollo-iPad Roam"  = $false
+    "Apollo-iMac"   = $false
+    "Apollo-Xiaomi" = $false
 }
 
 # Track which SudoVDA TargetID belongs to which streaming instance
 $instanceTargetIds = @{}
+$postConnectCleanups = @{}
 
-# Throttle state for Reconcile-Displays
+# Throttle & grace state for Reconcile-Displays
 $lastReconcileTick = 0
 $script:RECONCILE_INTERVAL_SEC = 10
-$script:GRACE_PERIOD_SEC = 5
+$script:connectGraceUntil = [DateTime]::MinValue
 $script:firstRun = $true
 
 # Probe state tracking for SudoVDA head (startup NVENC probe only)
@@ -867,91 +909,11 @@ function Restart-SunshineInstance([string]$confRel, [int]$webUiPort = 0) {
     Log-Watcher "  [RESTART] Complete for $confRel (PID: $newPid)"
 }
 
-# -- Ensure Roam Gating firewall rules exist (create if missing, then toggle) ---
-function Ensure-RoamGatingRules {
-    # These block rules are provisioned once by setup_firewall.ps1.
-    # If they don't exist (e.g. fresh machine, rules were accidentally deleted),
-    # create them here before attempting Set-NetFirewallRule -Enabled.
-    $tcpRule = Get-NetFirewallRule -DisplayName $ROAM_TCP_RULE -ErrorAction SilentlyContinue
-    if (-not $tcpRule) {
-        Log-Watcher "  [FIREWALL] Roam TCP gating rule missing  -  creating it..."
-        try {
-            New-NetFirewallRule -DisplayName $ROAM_TCP_RULE -Direction Inbound -Action Block -Protocol TCP `
-                -LocalPort @("48184","48189","48190","48210") -InterfaceAlias "Wi-Fi" `
-                -Profile Any -Enabled False `
-                -Description "Dynamic Roam Gating: Blocks Roam TCP on Wi-Fi when USB-C is docked" `
-                -ErrorAction Stop | Out-Null
-            Log-Watcher "  [FIREWALL] Roam TCP rule created (Enabled=False standby)."
-        } catch { Log-Watcher "  [FIREWALL-ERR] Could not create Roam TCP rule: $_ (need elevated session)" }
-    }
-    $udpRule = Get-NetFirewallRule -DisplayName $ROAM_UDP_RULE -ErrorAction SilentlyContinue
-    if (-not $udpRule) {
-        Log-Watcher "  [FIREWALL] Roam UDP gating rule missing  -  creating it..."
-        try {
-            New-NetFirewallRule -DisplayName $ROAM_UDP_RULE -Direction Inbound -Action Block -Protocol UDP `
-                -LocalPort @("48198-48210") -InterfaceAlias "Wi-Fi" `
-                -Profile Any -Enabled False `
-                -Description "Dynamic Roam Gating: Blocks Roam UDP on Wi-Fi when USB-C is docked" `
-                -ErrorAction Stop | Out-Null
-            Log-Watcher "  [FIREWALL] Roam UDP rule created (Enabled=False standby)."
-        } catch { Log-Watcher "  [FIREWALL-ERR] Could not create Roam UDP rule: $_ (need elevated session)" }
-    }
-}
-
-# -- Roam Gating helpers (Enable/Disable existing rules  -  do NOT remove them) ---
-function Enable-RoamGating {
-    Ensure-RoamGatingRules
-    try {
-        Set-NetFirewallRule -DisplayName $ROAM_TCP_RULE -Enabled True -ErrorAction Stop
-        Set-NetFirewallRule -DisplayName $ROAM_UDP_RULE -Enabled True -ErrorAction Stop
-        Log-Watcher "  [FIREWALL] Roam Gating ENABLED (Wired is docked  -  Roam Wi-Fi blocked)"
-    } catch {
-        # Fallback to elevated Scheduled Task helper
-        try {
-            [System.IO.File]::WriteAllText("C:\ApolloProject\firewall_desired_state.txt", "WiredActive", [System.Text.UTF8Encoding]::new($false))
-            $null = & schtasks.exe /run /tn "ApolloFirewallHelper" 2>&1
-            Log-Watcher "  [FIREWALL] Roam Gating ENABLED via ApolloFirewallHelper"
-        } catch { Log-Watcher "  [FIREWALL-ERR] Enable-RoamGating: $_" }
-    }
-}
-
-function Disable-RoamGating {
-    Ensure-RoamGatingRules
-    try {
-        Set-NetFirewallRule -DisplayName $ROAM_TCP_RULE -Enabled False -ErrorAction Stop
-        Set-NetFirewallRule -DisplayName $ROAM_UDP_RULE -Enabled False -ErrorAction Stop
-        Log-Watcher "  [FIREWALL] Roam Gating DISABLED (Wired unplugged  -  Wi-Fi roaming open)"
-    } catch {
-        # Fallback to elevated Scheduled Task helper
-        try {
-            [System.IO.File]::WriteAllText("C:\ApolloProject\firewall_desired_state.txt", "WiredInactive", [System.Text.UTF8Encoding]::new($false))
-            $null = & schtasks.exe /run /tn "ApolloFirewallHelper" 2>&1
-            Log-Watcher "  [FIREWALL] Roam Gating DISABLED via ApolloFirewallHelper"
-        } catch { Log-Watcher "  [FIREWALL-ERR] Disable-RoamGating: $_" }
-    }
-}
-
-# -- Wired Wi-Fi Block helper (Locked to Enabled = True) ------------------------
-# Apollo-iPad Wired Block on Wi-Fi (TCP & UDP) MUST ALWAYS STAY Enabled = True!
-# Artemis must NEVER discover or reach config (47989/47984) via Wi-Fi (192.168.1.102).
-# It must ONLY connect via the direct USB-C Ethernet wire (192.168.3.1).
-function Ensure-WiredWifiBlockActive {
-    try {
-        Set-NetFirewallRule -DisplayName $WIRED_BLOCK_TCP_RULE -Enabled True -ErrorAction Stop
-        Set-NetFirewallRule -DisplayName $WIRED_BLOCK_UDP_RULE -Enabled True -ErrorAction Stop
-    } catch {
-        try {
-            [System.IO.File]::WriteAllText("C:\ApolloProject\firewall_desired_state.txt", "WiredActive", [System.Text.UTF8Encoding]::new($false))
-            $null = & schtasks.exe /run /tn "ApolloFirewallHelper" 2>&1
-        } catch {}
-    }
-}
-
-# -- Handle USB-C link transition: Up  ->  wired active ---------------------------
+# -- Handle USB-C link transition: Up -> enforce wired priority (Wi-Fi stays open) --
 function Handle-WiredPlugIn {
-    Log-Watcher "[LINK] USB-C Ethernet 2 DOCKED  ->  Enforcing wired priority"
+    Log-Watcher "[LINK] USB-C Ethernet 2 DOCKED  ->  Enforcing wired priority (Wi-Fi open for failover)"
 
-    # 1. Metric enforcement
+    # 1. Metric enforcement (Ethernet 2 metric 2 < Wi-Fi metric 50 -> wired wins automatically)
     try { Set-NetIPInterface -InterfaceAlias $WIRED_NIC_ALIAS -InterfaceMetric $WIRED_METRIC_ACTIVE  -ErrorAction SilentlyContinue } catch {}
     try { Set-NetIPInterface -InterfaceAlias "Wi-Fi"           -InterfaceMetric $WIFI_METRIC_DOCKED   -ErrorAction SilentlyContinue } catch {}
 
@@ -965,55 +927,22 @@ function Handle-WiredPlugIn {
             Log-Watcher "  [ROUTE] RouteMetric=1 on $prefix via $WIRED_NIC_ALIAS"
         }
     } catch {}
-
-    # 3. Gate Roam instance on Wi-Fi (Wired Wi-Fi block is locked True)
-    Enable-RoamGating
-    Ensure-WiredWifiBlockActive
-
-    # 4. If Roam is currently streaming, force-restart it so the virtual head drops immediately
-    if ($streaming["Apollo-iPad Roam"]) {
-        Log-Watcher "  [ACTION] Roam was streaming  -  restarting config3 to drop wireless virtual head"
-        $streaming["Apollo-iPad Roam"] = $false
-        Restart-SunshineInstance $CONFIG_ROAM_CFG -webUiPort 48190
-    }
 }
 
-# -- Handle USB-C link transition: Down/NotPresent  ->  wired removed -------------
+# -- Handle USB-C link transition: Down/NotPresent -> restore normal Wi-Fi metric --
 function Handle-WiredUnplug {
-    Log-Watcher "[LINK] USB-C Ethernet 2 REMOVED  ->  Releasing wireless roam"
-
-    # 1. Restore Wi-Fi metric
+    Log-Watcher "[LINK] USB-C Ethernet 2 REMOVED  ->  Restoring Wi-Fi metric $WIFI_METRIC_ROAMING (Apollo-Xiaomi open on Wi-Fi/Tailscale)"
     try { Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric $WIFI_METRIC_ROAMING -ErrorAction SilentlyContinue } catch {}
-
-    # 2. Release Roam Gating so wireless roam port becomes reachable on Wi-Fi
-    # Note: Wired Wi-Fi Block stays permanently Enabled = True
-    Disable-RoamGating
-
-    # 3. Force-restart config (wired) to immediately release SudoVDA virtual head
-    #    instead of waiting for TCP keepalive timeout (15â€"30 s)
-    if ($streaming["Apollo-iPad Wired"]) {
-        Log-Watcher "  [ACTION] Wired instance was streaming  -  restarting config to release Display 2"
-        $streaming["Apollo-iPad Wired"] = $false
-        Restart-SunshineInstance $CONFIG_WIRED_CFG -webUiPort 47990
-    } else {
-        # Restart anyway to flush any orphaned SudoVDA head from abrupt unplug
-        Log-Watcher "  [ACTION] Restarting config instance to flush any orphaned SudoVDA head"
-        Restart-SunshineInstance $CONFIG_WIRED_CFG -webUiPort 47990
-    }
 }
 
 # -- Link state & Peer Reachability check ---------------------------------------
-# Dual-Condition Link Sensing:
-# 1. Physical/virtual NIC must report Status = "Up"
-# 2. Peer tablet on the wired direct link (192.168.3.x) must respond to an ARP/ICMP probe
-#    This guarantees Apollo Roam is NEVER gated off Wi-Fi if the wired path to the tablet isn't live!
 $script:wiredFailCount = 0
 
 function Test-WiredPeerReachable {
     try {
-        # 1. Fast check: active TCP connection to Wired Sunshine instance (47989/47984)
+        # 1. Fast check: active TCP connection to Apollo-Xiaomi over direct-link IP (48189/48184)
         $tcpActive = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object {
-            $_.LocalPort -in @(47989, 47984) -and $_.State -eq 'Established' -and $_.RemoteAddress -like "192.168.3.*"
+            $_.LocalPort -in @(48189, 48184) -and $_.State -eq 'Established' -and $_.RemoteAddress -like "192.168.3.*"
         }
         if ($tcpActive) {
             $script:wiredFailCount = 0
@@ -1021,7 +950,6 @@ function Test-WiredPeerReachable {
         }
 
         # 2. Active ICMP ping probe: 2 attempts x 250ms timeout to 192.168.3.2
-        # NEVER trust Stale/Delay/Incomplete ARP cache entries!
         $ping = New-Object System.Net.NetworkInformation.Ping
         $pingSuccess = $false
         for ($i = 0; $i -lt 2; $i++) {
@@ -1039,10 +967,8 @@ function Test-WiredPeerReachable {
             return $true
         }
 
-        # 3. Flap damping: require 2 consecutive failed polling cycles before declaring unreachable
         $script:wiredFailCount++
         if ($script:wiredFailCount -lt 2) {
-            # Still in grace period, report previous state as reachable
             return $true
         }
 
@@ -1056,7 +982,6 @@ function Get-WiredLinkState {
     $nic = Get-NetAdapter -InterfaceAlias $WIRED_NIC_ALIAS -ErrorAction SilentlyContinue
     if (-not $nic -or $nic.Status -ne "Up") { return "Down" }
 
-    # Both conditions required: NIC is Up AND peer tablet is reachable on 192.168.3.x
     $peerLive = Test-WiredPeerReachable
     if ($peerLive) {
         return "Up"
@@ -1065,55 +990,98 @@ function Get-WiredLinkState {
     }
 }
 
-$lastLinkState  = Get-WiredLinkState   # Initialize from LIVE state to avoid false ""  ->  "Up" transition on startup
+$lastLinkState  = Get-WiredLinkState
 $linkTickCount  = 0
-$LOG_TICKS_PER_LINK_POLL = [int]($LINK_POLL_MS / $LOG_POLL_MS)  # ~13
+$LOG_TICKS_PER_LINK_POLL = [int]($LINK_POLL_MS / $LOG_POLL_MS)
 
 Log-Watcher "Entering event monitor loop (log poll: ${LOG_POLL_MS}ms, link poll: ${LINK_POLL_MS}ms)..."
 
-# Ensure Roam Gating firewall rule templates exist before first toggle
-Ensure-RoamGatingRules
-
-# Sync firewall rules to match LIVE wired state at startup
-# Apollo-iPad Wired Block on Wi-Fi stays permanently locked to Enabled = True
-Ensure-WiredWifiBlockActive
-Log-Watcher "[STARTUP] Initial wired link state: $lastLinkState"
+Log-Watcher "[STARTUP] Initial wired link state: $lastLinkState (Apollo-Xiaomi open on Wired + Wi-Fi + Tailscale)"
 if ($lastLinkState -eq "Up") {
-    Log-Watcher "[STARTUP] Wired peer live at boot  -  enabling Roam Gating (Wi-Fi roaming blocked)"
-    Enable-RoamGating
+    Handle-WiredPlugIn
 } else {
-    Log-Watcher "[STARTUP] No wired peer  -  disabling Roam Gating (Wi-Fi roaming open)"
-    Disable-RoamGating
+    try { Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric $WIFI_METRIC_ROAMING -ErrorAction SilentlyContinue } catch {}
+}
+
+function Get-ProtectedTargetIds {
+    $ids = @()
+    foreach ($tid in $instanceTargetIds.Values) {
+        if ($tid -gt 0) { $ids += [uint32]$tid }
+    }
+    return [uint32[]]$ids
+}
+
+function Sync-ClientTargetId([string]$InstanceName, [uint32[]]$OtherIds) {
+    try {
+        $otherSet = [System.Collections.Generic.HashSet[uint32]]::new()
+        foreach ($oid in $OtherIds) { if ($oid -gt 0) { [void]$otherSet.Add($oid) } }
+        $activeSudo = [DisplayWatcherHelper]::GetActiveSudoTargets()
+        foreach ($st in $activeSudo) {
+            if (-not $otherSet.Contains($st.TargetId)) {
+                $isSmallProbe = ($st.Width -eq 800 -and $st.Height -eq 600)
+                if (-not $isSmallProbe) {
+                    $instanceTargetIds[$InstanceName] = [uint32]$st.TargetId
+                    Log-Watcher "[$InstanceName] Mapped live SudoVDA TargetID=$($st.TargetId) ($($st.Width)x$($st.Height), '$($st.Friendly)')"
+                    return $true
+                }
+            }
+        }
+    } catch {}
+    return $false
 }
 
 # -- Main Loop ------------------------------------------------------------------
 # Strict Display-to-Stream Reconciler
 # Hard invariant: Active Displays == 1 (Internal) + Exact Number of Active Virtual-Display Streams
 function Reconcile-Displays {
+    param([switch]$Force)
     try {
-        # Throttle: only run every $RECONCILE_INTERVAL_SEC seconds unless forced
-        $nowSec = [int]((Get-Date).ToUniversalTime().Subtract((Get-Date "1970-01-01").ToUniversalTime()).TotalSeconds)
-        if ($nowSec - $script:lastReconcileTick -lt $script:RECONCILE_INTERVAL_SEC) { return }
-        $script:lastReconcileTick = $nowSec
+        $now = Get-Date
+        if (-not $Force) {
+            $nowSec = [int]($now.ToUniversalTime().Subtract((Get-Date "1970-01-01").ToUniversalTime()).TotalSeconds)
+            if ($nowSec -lt ($script:lastReconcileTick + $script:RECONCILE_INTERVAL_SEC)) { return }
+            $script:lastReconcileTick = $nowSec
+        }
 
-        $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
+        # Never interfere during the 8s startup NVENC probe window or 6s client-connect grace window
+        if ($now -lt $script:probeUntil -or $now -lt $script:connectGraceUntil) { return }
+
+        $keepTargetIds = Get-ProtectedTargetIds
         $streamingCount = 0
-        foreach ($v in $streaming.Values) { if ($v) { $streamingCount++ } }
+        $allMapped = $true
+        foreach ($kv in $streaming.GetEnumerator()) {
+            if ($kv.Value) {
+                $streamingCount++
+                if (-not ($instanceTargetIds.ContainsKey($kv.Key) -and $instanceTargetIds[$kv.Key] -gt 0)) {
+                    $allMapped = $false
+                }
+            }
+        }
         $expected = 1 + $streamingCount
+
+        # Always sweep orphaned 800x600 SudoMakerVDD probe heads outside probe window
+        $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
+        if ($curActive -gt $expected) {
+            $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($keepTargetIds)
+            $afterProbe = [DisplayWatcherHelper]::CountActiveDisplays()
+            if ($afterProbe -lt $curActive) {
+                Log-Watcher "[RECONCILER] Swept orphaned 800x600 SudoMakerVDD probe(s): Active $curActive -> $afterProbe (Expected=$expected, res=$probeRes)"
+            }
+            $curActive = $afterProbe
+        }
 
         if ($curActive -le $expected) { return }
 
+        # Only cull extra non-probe SudoVDA targets once every live stream's TargetID is confirmed
+        if ($streamingCount -gt 0 -and (-not $allMapped)) {
+            Log-Watcher "[RECONCILER] Skipping cull (Active=$curActive Expected=$expected): waiting for active stream TargetID mapping"
+            return
+        }
+
         $excess = $curActive - $expected
-        Log-Watcher "[RECONCILER] Active=$curActive Expected=$expected  -  deactivating $excess excess SudoVDA target(s)"
-
-        # Build list of TargetIDs to keep active: DISPLAY1 (physical) + streaming instances' SudoVDA targets
-        $keepTargetIds = @()
-        foreach ($tid in $instanceTargetIds.Values) { if ($tid -gt 0) { $keepTargetIds += $tid } }
-
-        # Apply targeted config: keep only physical displays + streaming instances' targets
-        $arr = [uint32[]]@($keepTargetIds)
-        $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
-        Log-Watcher "[RECONCILER] ApplyTargetsForStreaming returned: $res"
+        Log-Watcher "[RECONCILER] Active=$curActive Expected=$expected  -  deactivating $excess excess non-streaming SudoVDA target(s) (keep=$($keepTargetIds -join ','))"
+        $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($keepTargetIds)
+        Log-Watcher "[RECONCILER] ActivateTargetsForStreaming returned: $res"
     } catch {
         Log-Watcher "[RECONCILER-ERR] $_"
     }
@@ -1134,27 +1102,52 @@ while ($true) {
         $lines = Read-NewLogLines $wc
         foreach ($line in $lines) {
 
-            # CLIENT CONNECTED  ->  activate via SDC_TOPOLOGY_EXTEND, then deactivate probe targets
+            # CLIENT CONNECTED  ->  activate via SDC_TOPOLOGY_EXTEND immediately, map its TargetID, NEVER drop live streams
             if ($line -match "Display mode for client") {
-                if (-not $streaming[$wc.Name]) {
-                    Log-Watcher "[$($wc.Name)] Client connected  ->  Applying SDC_TOPOLOGY_EXTEND..."
-                    # Use global extend to activate client target instantly
-                    $extRes = [DisplayWatcherHelper]::ApplyExtend()
-                    Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
-                    # Wait 500ms for Windows to register the new head
-                    Start-Sleep -Milliseconds 500
-                    # Deactivate probe targets and non-streaming targets
-                    $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets()
-                    Log-Watcher "[$($wc.Name)] DeactivateProbeTargets returned: $probeRes"
-                    # Apply targeted config: keep physical + streaming instances' targets only
-                    $arr = [uint32[]]@($instanceTargetIds.Values | Where-Object { $_ -gt 0 })
-                    $extRes2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
-                    Log-Watcher "[$($wc.Name)] ActivateTargetsForStreaming returned: $extRes2"
-                    # Force reconciler immediately (bypass throttle)
-                    $script:lastReconcileTick = 0
-                    Reconcile-Displays
+                $otherIds = @()
+                foreach ($kv in $instanceTargetIds.GetEnumerator()) {
+                    if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $otherIds += [uint32]$kv.Value }
                 }
+
                 $streaming[$wc.Name] = $true
+                $script:connectGraceUntil = (Get-Date).AddSeconds(6)
+                $instanceTargetIds.Remove($wc.Name)
+
+                Log-Watcher "[$($wc.Name)] Client connected  ->  Applying SDC_TOPOLOGY_EXTEND immediately..."
+                $extRes = [DisplayWatcherHelper]::ApplyExtend()
+                Log-Watcher "[$($wc.Name)] ApplyExtend returned: $extRes"
+
+                $mapped = $false
+                for ($tryIdx = 0; $tryIdx -lt 6; $tryIdx++) {
+                    Start-Sleep -Milliseconds 150
+                    if ($tryIdx -eq 2) {
+                        # Re-apply extend once ~300ms in, matching Sunshine SudoVDA virtual display enumeration timing
+                        $extRetry = [DisplayWatcherHelper]::ApplyExtend()
+                        Log-Watcher "[$($wc.Name)] ApplyExtend retry returned: $extRetry"
+                    }
+                    if (Sync-ClientTargetId -InstanceName $wc.Name -OtherIds ([uint32[]]$otherIds)) {
+                        $mapped = $true
+                        break
+                    }
+                }
+                if (-not $mapped) {
+                    Log-Watcher "[$($wc.Name)] TargetID not yet enumerated after 900ms; will map on 'Virtual Display created at'."
+                }
+                $postConnectCleanups[$wc.Name] = (Get-Date).AddSeconds(1)
+            }
+
+            # VIRTUAL DISPLAY CREATED  ->  guarantee it is extended to Windows desktop & capture its TargetID
+            if ($line -match "Virtual Display created at") {
+                if ($streaming[$wc.Name] -and (-not $instanceTargetIds.ContainsKey($wc.Name))) {
+                    $otherIds = @()
+                    foreach ($kv in $instanceTargetIds.GetEnumerator()) {
+                        if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $otherIds += [uint32]$kv.Value }
+                    }
+                    $extVdd = [DisplayWatcherHelper]::ApplyExtend()
+                    Log-Watcher "[$($wc.Name)] Virtual Display created  ->  ApplyExtend returned: $extVdd"
+                    Start-Sleep -Milliseconds 150
+                    [void](Sync-ClientTargetId -InstanceName $wc.Name -OtherIds ([uint32[]]$otherIds))
+                }
             }
 
             # STARTUP PROBE: when Sunshine creates a probe head for NVENC initialization
@@ -1166,73 +1159,77 @@ while ($true) {
                 $script:probeUntil = (Get-Date).AddSeconds(8)
             }
 
-            # NVENC probe complete: deactivate probe targets
+            # NVENC probe complete: deactivate ONLY 800x600 probe targets (never touch live client displays)
             if ($line -match "Found H\.264 encoder") {
                 if ($script:probeActive) {
                     Log-Watcher "[$($wc.Name)] NVENC confirmed  ->  Deactivating probe targets..."
-                    $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets()
+                    $protected = Get-ProtectedTargetIds
+                    $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
                     Log-Watcher "[$($wc.Name)] DeactivateProbeTargets returned: $probeRes"
                     $script:probeActive = $false
+                    $script:probeUntil = [DateTime]::MinValue
                 }
             }
 
-            # CLIENT DISCONNECTED  ->  update per-instance state
+            # CLIENT DISCONNECTED  ->  update per-instance state & keep remaining live streams intact
             if ($line -match "Virtual [Dd]isplay removed successfully|Stopping stream|CLIENT DISCONNECTED") {
                 Log-Watcher "[$($wc.Name)] Stream session ended."
                 $streaming[$wc.Name] = $false
+                $postConnectCleanups.Remove($wc.Name)
 
-                # Deactivate this disconnected client's specific SudoVDA target by TargetID
                 $tid = $instanceTargetIds[$wc.Name]
-                if ($tid -gt 0) {
-                    Log-Watcher "  [TOPOLOGY] Deactivating SudoVDA TargetID $tid for $($wc.Name)..."
-                    # Deactivate just this one target
-                    $keep = [uint32[]]@()
-                    $res = [DisplayWatcherHelper]::ActivateTargetsForStreaming($keep)
-                    # Now reactivate remaining streaming instances' targets
-                    $remaining = @()
-                    foreach ($kv in $instanceTargetIds.GetEnumerator()) {
-                        if ($kv.Key -ne $wc.Name -and $kv.Value -gt 0) { $remaining += $kv.Value }
-                    }
-                    if ($remaining.Count -gt 0) {
-                        $arr = [uint32[]]@($remaining)
-                        $res2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($arr)
-                        Log-Watcher "  [TOPOLOGY] Reactivated remaining targets: $($remaining -join ', ')"
-                    }
-                    $instanceTargetIds.Remove($wc.Name)
-                    Log-Watcher "  [TOPOLOGY] Removed TargetID mapping for $($wc.Name)"
-                } else {
-                    Log-Watcher "  [TOPOLOGY] No TargetID recorded for $($wc.Name), skipping target deactivation."
-                }
+                $instanceTargetIds.Remove($wc.Name)
 
-                # Force reconciler immediately (bypass throttle)
-                $script:lastReconcileTick = 0
-                Reconcile-Displays
-
-                # Only collapse to internal if ALL instances are idle
-                Start-Sleep -Milliseconds 1200
-                $anyStillStreaming = $streaming.Values -contains $true
-                if (-not $anyStillStreaming) {
-                    $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
-                    Log-Watcher "No active streaming clients remaining (active displays: $curActive)  ->  Collapsing to internal."
-                    $intRes = [DisplayWatcherHelper]::ApplyInternal()
-                    Log-Watcher "ApplyInternal returned: $intRes"
+                $remaining = Get-ProtectedTargetIds
+                if (($streaming.Values -contains $true) -and $remaining.Count -gt 0) {
+                    if ($tid -gt 0) {
+                        $res2 = [DisplayWatcherHelper]::ActivateTargetsForStreaming($remaining)
+                        Log-Watcher "  [TOPOLOGY] Deactivated TargetID $tid; kept remaining active targets: $($remaining -join ', ') (res=$res2)"
+                    }
                 } else {
-                    $activeNames = ($streaming.GetEnumerator() | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Key }) -join ", "
-                    Log-Watcher "[$($wc.Name)] Disconnected but other instance(s) still streaming ($activeNames)."
+                    # Wait briefly in case of immediate reconnect, then collapse to internal if idle
+                    Start-Sleep -Milliseconds 1200
+                    $anyStillStreaming = $streaming.Values -contains $true
+                    if (-not $anyStillStreaming) {
+                        $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
+                        Log-Watcher "No active streaming clients remaining (active displays: $curActive)  ->  Collapsing to internal."
+                        $intRes = [DisplayWatcherHelper]::ApplyInternal()
+                        Log-Watcher "ApplyInternal returned: $intRes"
+                    } else {
+                        $activeNames = ($streaming.GetEnumerator() | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Key }) -join ", "
+                        Log-Watcher "[$($wc.Name)] Disconnected but other instance(s) still streaming ($activeNames)."
+                    }
                 }
             }
         }
     }
-    # Probe timeout: deactivate probe targets after 8 seconds
+
+    # Deferred 1s post-connect cleanup: sweep any orphaned 800x600 probe & verify active count
+    if ($postConnectCleanups.Count -gt 0) {
+        $nowCleanup = Get-Date
+        foreach ($cname in @($postConnectCleanups.Keys)) {
+            if ($nowCleanup -ge $postConnectCleanups[$cname]) {
+                $postConnectCleanups.Remove($cname)
+                if ($nowCleanup -gt $script:probeUntil) {
+                    $protected = Get-ProtectedTargetIds
+                    $pRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
+                    Log-Watcher "[$cname] Post-connect 1s sweep DeactivateProbeTargets returned: $pRes (protected=$($protected -join ','))"
+                }
+            }
+        }
+    }
+
+    # Probe timeout: deactivate 800x600 probe targets after 8 seconds
     if ($script:probeActive -and (Get-Date) -gt $script:probeUntil) {
         Log-Watcher "[PROBE] Timeout expired  ->  Deactivating probe targets..."
-        $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets()
+        $protected = Get-ProtectedTargetIds
+        $probeRes = [DisplayWatcherHelper]::DeactivateProbeTargets($protected)
         Log-Watcher "[PROBE] DeactivateProbeTargets returned: $probeRes"
         $script:probeActive = $false
+        $script:probeUntil = [DateTime]::MinValue
     }
 
     # Strict Display-to-Stream Reconciler: enforce Active Displays == 1 + streaming count
-    # Skip on first run to avoid deactivating targets before $instanceTargetIds is seeded
     if (-not $script:firstRun) {
         Reconcile-Displays
     }

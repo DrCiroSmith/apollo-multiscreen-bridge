@@ -1,165 +1,120 @@
 {
-    "$schema":  "https://json-schema.org/draft/2020-12/schema",
-    "version":  "1.2.0",
-    "description":  "SAMPLE / template profile configuration â€” copy to profiles.json and adjust paths \u0026 UUIDs for your system",
-    "general":  {
-                    "sunshine_dir":  "C:\\ApolloProject\\Apollo",
-                    "sunshine_bin":  "sunshine.exe",
-                    "backup_dir":  "C:\\ApolloProject\\Apollo\\backups",
-                    "stagger_delay_ms":  3500,
-                    "adapter_name":  "NVIDIA GeForce RTX 5080 Laptop GPU",
-                    "encoder":  "nvenc"
-                },
-    "profiles":  [
-                     {
-                         "id":  "ipad-wired",
-                         "name":  "Apollo-iPad Wired",
-                         "config_dir":  "config",
-                         "port_base":  47989,
-                         "webui_port":  47990,
-                         "unique_id":  "REPLACE-WITH-UNIQUE-GUID-1",
-                         "display":  {
-                                         "display_index":  2,
-                                         "output_name":  "{YOUR-SUDOVDA-DISPLAY-GUID}",
-                                         "resolution_native":  "3200x2136",
-                                         "resolution_scaled":  "2400x1600",
-                                         "refresh_rates":  [
-                                                               144,
-                                                               120,
-                                                               60
-                                                           ],
-                                         "refresh_rate":  144,
-                                         "virtual_display":  true,
-                                         "double_refreshrate":  false,
-                                         "aspect_ratio":  "3:2",
-                                         "position":  {
-                                                          "x":  2048,
-                                                          "y":  0
-                                                      }
-                                     },
-                         "network":  {
-                                         "interface_alias":  "Ethernet 2",
-                                         "subnet":  "192.168.3.0/24",
-                                         "host_ip":  "192.168.3.1",
-                                         "priority_metric":  2,
-                                         "wifi_metric_when_docked":  50,
-                                         "enforce_wired_only":  true,
-                                         "block_on_interfaces":  [
-                                                                     "Wi-Fi"
-                                                                 ],
-                                         "roam_gating_rules":  [
-                                                                   "Apollo Roam Gating (Wired Active Block TCP)",
-                                                                   "Apollo Roam Gating (Wired Active Block UDP)"
-                                                               ]
-                                     },
-                         "moonlight_uri":  "moonlight://192.168.3.1:47989/?app=Desktop",
-                         "role":  "Display 2: Tablet â€” USB-C direct link (3200x2136 native 3:2 @ 144Hz). PRIMARY when docked."
-                     },
-                     {
-                         "id":  "imac-direct",
-                         "name":  "Apollo-iMac",
-                         "config_dir":  "config2",
-                         "port_base":  48089,
-                         "webui_port":  48090,
-                         "unique_id":  "REPLACE-WITH-UNIQUE-GUID-2",
-                         "display":  {
-                                         "display_index":  3,
-                                         "output_name":  "{YOUR-IMAC-DISPLAY-GUID}",
-                                         "resolution_native":  "3840x2160",
-                                         "resolution_scaled":  "2560x1440",
-                                         "refresh_rates":  [
-                                                               60
-                                                           ],
-                                         "refresh_rate":  60,
-                                         "virtual_display":  true,
-                                         "double_refreshrate":  false,
-                                         "aspect_ratio":  "16:9",
-                                         "position":  {
-                                                          "x":  4693,
-                                                          "y":  0
-                                                      }
-                                     },
-                         "network":  {
-                                         "interface_alias":  "Ethernet",
-                                         "subnet":  "192.168.13.0/24",
-                                         "host_ip":  "192.168.13.1",
-                                         "priority_metric":  5,
-                                         "enforce_wired_only":  false,
-                                         "block_on_interfaces":  [
-                                                                     "Wi-Fi"
-                                                                 ]
-                                     },
-                         "role":  "Display 3: Secondary monitor â€” dedicated Cat 8 direct RJ45 (3840x2160 @ 60Hz)."
-                     },
-                     {
-                         "id":  "ipad-roam",
-                         "name":  "Apollo-iPad Roam",
-                         "config_dir":  "config3",
-                         "port_base":  48189,
-                         "webui_port":  48190,
-                         "unique_id":  "REPLACE-WITH-UNIQUE-GUID-3",
-                         "display":  {
-                                         "display_index":  2,
-                                         "output_name":  "{YOUR-SUDOVDA-DISPLAY-GUID}",
-                                         "resolution_native":  "3200x2136",
-                                         "resolution_scaled":  "2400x1600",
-                                         "refresh_rates":  [
-                                                               120,
-                                                               60
-                                                           ],
-                                         "refresh_rate":  120,
-                                         "virtual_display":  true,
-                                         "double_refreshrate":  false,
-                                         "aspect_ratio":  "3:2",
-                                         "position":  {
-                                                          "x":  2048,
-                                                          "y":  0
-                                                      }
-                                     },
-                         "network":  {
-                                         "interface_alias":  "Wi-Fi",
-                                         "subnet":  "192.168.1.0/24",
-                                         "tailscale_subnet":  "100.0.0.0/8",
-                                         "priority_metric":  30,
-                                         "wifi_metric_when_roaming":  30,
-                                         "enforce_wired_only":  false,
-                                         "block_on_interfaces":  [
-
-                                                                 ],
-                                         "gated_by":  "Apollo Roam Gating (Wired Active Block TCP/UDP)"
-                                     },
-                         "moonlight_uri":  "moonlight://\u003cwifi-ip\u003e:48189/?app=Desktop",
-                         "role":  "Display 2: Tablet â€” Wi-Fi / Tailscale fallback (2400x1600 scaled 3:2 @ 120Hz). ACTIVE only when USB-C is unplugged."
-                     },
-                     {
-                         "id":  "firetv-mirror",
-                         "name":  "Apollo-Main Mirror",
-                         "config_dir":  "config4",
-                         "port_base":  48289,
-                         "webui_port":  48290,
-                         "unique_id":  "REPLACE-WITH-UNIQUE-GUID-4",
-                         "display":  {
-                                         "display_index":  1,
-                                         "output_name":  "internal",
-                                         "resolution_native":  "1920x1080",
-                                         "refresh_rates":  [
-                                                               60
-                                                           ],
-                                         "refresh_rate":  60,
-                                         "virtual_display":  false,
-                                         "double_refreshrate":  false,
-                                         "aspect_ratio":  "16:9"
-                                     },
-                         "network":  {
-                                         "interface_alias":  "Wi-Fi",
-                                         "priority_metric":  30,
-                                         "enforce_wired_only":  false,
-                                         "block_on_interfaces":  [
-
-                                                                 ]
-                                     },
-                         "encoder":  "quicksync",
-                         "role":  "Display 1: Internal screen mirror â€” Fire TV Stick via Intel QuickSync."
-                     }
-                 ]
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "version": "1.3.0",
+  "description": "SAMPLE / template profile configuration - copy to profiles.json and adjust paths & UUIDs for your system",
+  "general": {
+    "sunshine_dir": "C:\\ApolloProject\\Apollo",
+    "sunshine_bin": "sunshine.exe",
+    "backup_dir": "C:\\ApolloProject\\Apollo\\backups",
+    "stagger_delay_ms": 3500,
+    "adapter_name": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "encoder": "nvenc"
+  },
+  "profiles": [
+    {
+      "id": "imac-direct",
+      "name": "Apollo-iMac",
+      "config_dir": "config2",
+      "port_base": 48089,
+      "webui_port": 48090,
+      "unique_id": "REPLACE-WITH-UNIQUE-GUID-2",
+      "display": {
+        "display_index": 3,
+        "output_name": "{YOUR-IMAC-DISPLAY-GUID}",
+        "resolution_native": "3840x2160",
+        "resolution_scaled": "2560x1440",
+        "refresh_rates": [
+          60
+        ],
+        "refresh_rate": 60,
+        "virtual_display": true,
+        "double_refreshrate": false,
+        "aspect_ratio": "16:9",
+        "position": {
+          "x": 4693,
+          "y": 0
+        }
+      },
+      "network": {
+        "interface_alias": "Ethernet",
+        "subnet": "192.168.13.0/24",
+        "host_ip": "192.168.13.1",
+        "priority_metric": 5,
+        "enforce_wired_only": false,
+        "block_on_interfaces": []
+      },
+      "encoder": "nvenc",
+      "role": "Display 3: Secondary monitor - dedicated Cat 8 direct RJ45 (3840x2160 @ 60Hz)."
+    },
+    {
+      "id": "xiaomi",
+      "name": "Apollo-Xiaomi",
+      "config_dir": "config3",
+      "port_base": 48189,
+      "webui_port": 48190,
+      "unique_id": "REPLACE-WITH-UNIQUE-GUID-3",
+      "display": {
+        "display_index": 2,
+        "output_name": "{YOUR-SUDOVDA-DISPLAY-GUID}",
+        "resolution_native": "3200x2136",
+        "resolution_scaled": "2400x1600",
+        "refresh_rates": [
+          144,
+          120,
+          60
+        ],
+        "refresh_rate": 120,
+        "virtual_display": true,
+        "double_refreshrate": false,
+        "aspect_ratio": "3:2",
+        "position": {
+          "x": 2048,
+          "y": 0
+        }
+      },
+      "network": {
+        "interface_alias": "Ethernet 2",
+        "subnet": "192.168.3.0/24",
+        "host_ip": "192.168.3.1",
+        "wifi_subnet": "192.168.1.0/24",
+        "tailscale_subnet": "100.0.0.0/8",
+        "priority_metric": 2,
+        "wifi_metric_when_roaming": 30,
+        "enforce_wired_only": false,
+        "block_on_interfaces": []
+      },
+      "encoder": "nvenc",
+      "moonlight_uri": "moonlight://<host-ip>:48189/?app=Desktop",
+      "role": "Display 2: Unified Xiaomi Pad 7 Pro instance over BOTH USB-C wired and Wi-Fi / Tailscale."
+    },
+    {
+      "id": "firetv-mirror",
+      "name": "Apollo-Main Mirror",
+      "config_dir": "config4",
+      "port_base": 48289,
+      "webui_port": 48290,
+      "unique_id": "REPLACE-WITH-UNIQUE-GUID-4",
+      "display": {
+        "display_index": 1,
+        "output_name": "internal",
+        "resolution_native": "2048x1280",
+        "refresh_rates": [
+          240,
+          60
+        ],
+        "refresh_rate": 240,
+        "virtual_display": false,
+        "double_refreshrate": false,
+        "aspect_ratio": "16:10"
+      },
+      "network": {
+        "interface_alias": "Wi-Fi",
+        "priority_metric": 30,
+        "enforce_wired_only": false,
+        "block_on_interfaces": []
+      },
+      "encoder": "quicksync",
+      "role": "Display 1: Internal screen mirror - Fire TV Stick via Intel QuickSync."
+    }
+  ]
 }

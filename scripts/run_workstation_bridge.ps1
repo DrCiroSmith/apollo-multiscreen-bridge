@@ -14,9 +14,8 @@ $sunshineBin = "C:\ApolloProject\Apollo\sunshine.exe"
 $sunshineDir = "C:\ApolloProject\Apollo"
 
 $profiles = @(
-    @{ Name = "Apollo-iPad Wired";   Dir = "C:\ApolloProject\Apollo\config";  Cfg = "C:\ApolloProject\Apollo\config\sunshine.conf";  Port = 47989; WebUI = 47990; UID = "ED614EF5-04D5-4888-BC01-91DF75519DE6"; VirtualDisplay = $true;  Encoder = "nvenc" },
     @{ Name = "Apollo-iMac";         Dir = "C:\ApolloProject\Apollo\config2"; Cfg = "C:\ApolloProject\Apollo\config2\sunshine.conf"; Port = 48089; WebUI = 48090; UID = "6782C174-29C9-43E8-8254-3926AA4F05A8"; VirtualDisplay = $true;  Encoder = "nvenc" },
-    @{ Name = "Apollo-iPad Roam";    Dir = "C:\ApolloProject\Apollo\config3"; Cfg = "C:\ApolloProject\Apollo\config3\sunshine.conf"; Port = 48189; WebUI = 48190; UID = "90484FCC-567B-4713-980F-BF0EF0B30FF3"; VirtualDisplay = $true;  Encoder = "nvenc" },
+    @{ Name = "Apollo-Xiaomi";       Dir = "C:\ApolloProject\Apollo\config3"; Cfg = "C:\ApolloProject\Apollo\config3\sunshine.conf"; Port = 48189; WebUI = 48190; UID = "90484FCC-567B-4713-980F-BF0EF0B30FF3"; VirtualDisplay = $true;  Encoder = "nvenc" },
     @{ Name = "Apollo-Main Mirror";  Dir = "C:\ApolloProject\Apollo\config4"; Cfg = "C:\ApolloProject\Apollo\config4\sunshine.conf"; Port = 48289; WebUI = 48290; UID = "E7FC3E15-B35A-4049-914E-9C8DE058B69B"; VirtualDisplay = $false; Encoder = "quicksync" }
 )
 
@@ -44,7 +43,7 @@ if (Test-Path "C:\ApolloProject\supervisor.pid") {
 }
 Start-Sleep -Milliseconds 600
 
-# 2. Sync credentials, paired client certificates, and unique IDs across all 4 profiles
+# 2. Sync credentials, paired client certificates, and unique IDs across all 3 profiles
 Write-Host "`n>>> [2/5] Synchronizing WebUI Credentials & Client Certificates..." -ForegroundColor Yellow
 $user = "sunshine"
 $salt = "T9XX4-Xx7GfqhKoT"
@@ -69,6 +68,17 @@ foreach ($p in $profiles) {
 }
 
 foreach ($p in $profiles) {
+    $statePath = Join-Path $p.Dir "sunshine_state.json"
+    if ($p.Dir -like "*\config3" -and (Test-Path $statePath)) {
+        try {
+            $c3 = Get-Content $statePath -Raw | ConvertFrom-Json
+            if ($c3.root.uniqueid -eq $p.UID -and $c3.root.named_devices) {
+                Write-Host "  [=] $($p.Name): Preserved existing config3\sunshine_state.json verbatim (UniqueID: $($p.UID))" -ForegroundColor Green
+                continue
+            }
+        } catch {}
+    }
+
     $normalizedDevices = @()
     foreach ($dev in $knownDevices.Values) {
         $normalizedDevices += [PSCustomObject]@{
@@ -82,7 +92,6 @@ foreach ($p in $profiles) {
         }
     }
 
-    $statePath = Join-Path $p.Dir "sunshine_state.json"
     $stateObj = [PSCustomObject]@{
         username = $user
         password = $hash
@@ -490,7 +499,7 @@ Set-TrayPromotion
 # 4. Enforce Persistent Taskbar Tray Icons & Launch Instances Completely Hidden
 Write-Host "`n>>> [4/5] Launching Decoupled Instances (SW_HIDE & Hardware Probe Enforced)..." -ForegroundColor Yellow
 
-# Hold temporary SudoVDA probe head open for RTX 5080 workstations (config, config2, config3)
+# Hold temporary SudoVDA probe head open for RTX 5080 workstations (config2, config3)
 Write-Host "  [>] Attaching temporary SudoVDA probe head to prime NVIDIA RTX 5080 NVENC capture pipeline..." -ForegroundColor Cyan
 $probeActive = [SudoVDAProbeHelper]::AddProbeHead()
 if ($probeActive) {
@@ -499,7 +508,7 @@ if ($probeActive) {
     Write-Warning "  [!] Could not attach SudoVDA probe head. Proceeding with launch..."
 }
 
-# Launch the 3 NVIDIA RTX 5080 profiles first while probe head is attached
+# Launch the 2 NVIDIA RTX 5080 profiles first while probe head is attached
 $rtxProfiles = $profiles | Where-Object { $_.Encoder -eq "nvenc" }
 foreach ($p in $rtxProfiles) {
     $cfgRel = $p.Cfg -replace '^.*Apollo\\',''

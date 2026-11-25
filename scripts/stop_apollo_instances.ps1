@@ -46,7 +46,7 @@ try {
 
 # 2. Graceful Shutdown via Native API & Window Messages
 Write-Host "`n>>> [2/4] Requesting Graceful Clean Shutdown (HTTP API & Tray Cleanup)..." -ForegroundColor Yellow
-$webUIs = @(47990, 48090, 48190, 48290)
+$webUIs = @(48090, 48190, 48290)
 $authHeader = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("sunshine:3764"))
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }

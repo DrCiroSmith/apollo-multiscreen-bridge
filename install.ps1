@@ -116,6 +116,6 @@ Write-Host "  - Scripts:        $scriptsDir" -ForegroundColor Gray
 Write-Host "  - Supervisor:     .\scripts\launch_and_heal.ps1" -ForegroundColor Gray
 Write-Host "  - Health Test:    .\scripts\selftest.ps1" -ForegroundColor Gray
 Write-Host "  - WebUIs:" -ForegroundColor Cyan
-Write-Host "    * Instance 1 (iPad Wired):  https://127.0.0.1:47990" -ForegroundColor Gray
-Write-Host "    * Instance 2 (iMac Direct): https://127.0.0.1:48090" -ForegroundColor Gray
-Write-Host "    * Instance 3 (iPad Roam):   https://127.0.0.1:48190`n" -ForegroundColor Gray
+Write-Host "    * Instance 1 (Apollo-iMac):        https://127.0.0.1:48090" -ForegroundColor Gray
+Write-Host "    * Instance 2 (Apollo-Xiaomi):      https://127.0.0.1:48190" -ForegroundColor Gray
+Write-Host "    * Instance 3 (Apollo-Main Mirror): https://127.0.0.1:48290`n" -ForegroundColor Gray

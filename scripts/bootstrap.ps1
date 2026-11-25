@@ -72,8 +72,8 @@ foreach ($prof in $rawJson.profiles) {
         }
         $usedGuids[$guid] = $prof.id
 
-        # Inherit WebUI credentials dynamically from base config if present
-        $baseStatePath = Join-Path $sunshineDir "config\sunshine_state.json"
+        # Inherit WebUI credentials dynamically from base config2 if present
+        $baseStatePath = Join-Path $sunshineDir "config2\sunshine_state.json"
         $baseUsername = "admin"
         $basePassword = ""
         $baseSalt = ""
@@ -109,7 +109,7 @@ foreach ($prof in $rawJson.profiles) {
     # 2. Base Apps & Credentials Setup
     $appsPath = Join-Path $targetDir "apps.json"
     if (-not (Test-Path $appsPath)) {
-        $defaultAppsPath = Join-Path $sunshineDir "config\apps.json"
+        $defaultAppsPath = Join-Path $sunshineDir "config2\apps.json"
         if (Test-Path $defaultAppsPath) {
             Copy-Item $defaultAppsPath $appsPath -Force
         } else {
@@ -123,7 +123,7 @@ foreach ($prof in $rawJson.profiles) {
     if (-not (Test-Path $confPath) -or $ForceRebuild) {
         $adapterName = if ($rawJson.general.adapter_name) { $rawJson.general.adapter_name } else { "NVIDIA GeForce RTX 5080 Laptop GPU" }
         $encoderType = if ($rawJson.general.encoder) { $rawJson.general.encoder } else { "nvenc" }
-        $fecLines = if ($prof.id -match "wired" -or $prof.id -match "roam") { @("fec_percentage = 5") } else { @() }
+        $fecLines = if ($prof.id -match "xiaomi|wired|roam") { @("fec_percentage = 20") } else { @() }
         $lines = @(
             "adapter_name = $adapterName",
             "always_use_virtual_display = enabled",

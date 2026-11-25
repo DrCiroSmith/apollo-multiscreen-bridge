@@ -1,36 +1,38 @@
-# firewall_toggle_helper.ps1 - Toggles Apollo Roam Gating rules elevated while keeping Wired Wi-Fi Block PERMANENTLY Enabled
-param([string]$State)
+# firewall_toggle_helper.ps1 - Removes legacy Roam Gating / Apollo-iPad Wired blocks and ensures Apollo-Xiaomi allow rules
+param([string]$State = "ConsolidateXiaomi")
 
-$stateFile = "C:\ApolloProject\firewall_desired_state.txt"
-if (-not $State -and (Test-Path $stateFile)) {
-    try {
-        $State = (Get-Content $stateFile -Raw).Trim()
-    } catch {}
+$legacyPatterns = @(
+    "Apollo Roam Gating*",
+    "Apollo-iPad Wired*",
+    "Apollo Apollo-iPad*",
+    "Apollo-iPad Roam*"
+)
+
+$removed = @()
+foreach ($pat in $legacyPatterns) {
+    Get-NetFirewallRule -DisplayName $pat -ErrorAction SilentlyContinue | ForEach-Object {
+        $dn = $_.DisplayName
+        Remove-NetFirewallRule -Name $_.Name -ErrorAction SilentlyContinue
+        $removed += $dn
+    }
 }
 
-$roamTcp = "Apollo Roam Gating (Wired Active Block TCP)"
-$roamUdp = "Apollo Roam Gating (Wired Active Block UDP)"
-$wiredTcp = "Apollo-iPad Wired Block on Wi-Fi TCP"
-$wiredUdp = "Apollo-iPad Wired Block on Wi-Fi UDP"
+# Ensure universal Any-profile allow rules for Apollo-Xiaomi (48189) across Wired, Wi-Fi & Tailscale
+$xiaomiRules = @(
+    @{ Name = "Apollo-Xiaomi Allow TCP Inbound";  Dir = "Inbound";  Proto = "TCP"; Ports = @("48184", "48189", "48190", "48210") },
+    @{ Name = "Apollo-Xiaomi Allow TCP Outbound"; Dir = "Outbound"; Proto = "TCP"; Ports = @("48184", "48189", "48190", "48210") },
+    @{ Name = "Apollo-Xiaomi Allow UDP Streaming Inbound";  Dir = "Inbound";  Proto = "UDP"; Ports = @("48198-48210") },
+    @{ Name = "Apollo-Xiaomi Allow UDP Streaming Outbound"; Dir = "Outbound"; Proto = "UDP"; Ports = @("48198-48210") }
+)
 
-# CRITICAL SECURITY GUARDRAIL:
-# Apollo-iPad Wired Block on Wi-Fi (TCP & UDP) MUST ALWAYS STAY Enabled = True!
-try { Set-NetFirewallRule -DisplayName $wiredTcp -Enabled True -ErrorAction SilentlyContinue } catch {}
-try { Set-NetFirewallRule -DisplayName $wiredUdp -Enabled True -ErrorAction SilentlyContinue } catch {}
-
-$logLine = ""
-if ($State -eq "WiredActive") {
-    try { Set-NetFirewallRule -DisplayName $roamTcp -Enabled True -ErrorAction SilentlyContinue } catch {}
-    try { Set-NetFirewallRule -DisplayName $roamUdp -Enabled True -ErrorAction SilentlyContinue } catch {}
-    $logLine = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] [ELEVATED-FW] Roam Gating ENABLED (WiredActive; Wired Block on Wi-Fi locked True)"
-} elseif ($State -eq "WiredInactive") {
-    try { Set-NetFirewallRule -DisplayName $roamTcp -Enabled False -ErrorAction SilentlyContinue } catch {}
-    try { Set-NetFirewallRule -DisplayName $roamUdp -Enabled False -ErrorAction SilentlyContinue } catch {}
-    $logLine = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] [ELEVATED-FW] Roam Gating DISABLED (WiredInactive; Wired Block on Wi-Fi locked True)"
+foreach ($xr in $xiaomiRules) {
+    Remove-NetFirewallRule -DisplayName $xr.Name -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName $xr.Name -Direction $xr.Dir -Action Allow -Protocol $xr.Proto `
+        -LocalPort $xr.Ports -Profile Any -Enabled True `
+        -Description "Apollo-Xiaomi streaming & WebUI access over USB-C Wired, Wi-Fi, and Tailscale" -ErrorAction SilentlyContinue | Out-Null
 }
 
-if ($logLine) {
-    try {
-        [System.IO.File]::AppendAllText("C:\ApolloProject\firewall_toggle.log", "$logLine`r`n", [System.Text.Encoding]::UTF8)
-    } catch {}
-}
+$logLine = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff')] [ELEVATED-FW] Consolidated firewall (State=$State; Removed=$($removed.Count): $($removed -join ', '))"
+try {
+    [System.IO.File]::AppendAllText("C:\ApolloProject\firewall_toggle.log", "$logLine`r`n", [System.Text.Encoding]::UTF8)
+} catch {}
