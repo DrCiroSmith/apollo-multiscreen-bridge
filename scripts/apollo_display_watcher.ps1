@@ -230,11 +230,11 @@ public class DisplayWatcherHelper {
             var modes = new DISPLAYCONFIG_MODE_INFO[mAct];
             int qErr = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ref pAct, paths, ref mAct, modes, IntPtr.Zero);
             if (qErr != 0) return 1;
-            int count = 0;
+            int sudoActive = 0;
             for (int i = 0; i < pAct; i++) {
-                if ((paths[i].flags & 0x00000001) != 0) count++;
+                if ((paths[i].flags & 0x00000001) != 0 && paths[i].targetInfo.id < 10000) sudoActive++;
             }
-            return count > 0 ? count : 1;
+            return 1 + sudoActive;
         } catch { return 1; }
     }
 }
@@ -885,8 +885,8 @@ function Reconcile-Displays {
     try {
         # Throttle: only run every $RECONCILE_INTERVAL_SEC seconds unless forced
         $nowSec = [int]((Get-Date).ToUniversalTime().Subtract((Get-Date "1970-01-01").ToUniversalTime()).TotalSeconds)
-        if ($nowSec - $lastReconcileTick -lt $script:RECONCILE_INTERVAL_SEC) { return }
-        $lastReconcileTick = $nowSec
+        if ($nowSec - $script:lastReconcileTick -lt $script:RECONCILE_INTERVAL_SEC) { return }
+        $script:lastReconcileTick = $nowSec
 
         $curActive = [DisplayWatcherHelper]::CountActiveDisplays()
         $streamingCount = 0
