@@ -96,6 +96,9 @@ public class WiiUBluetoothPairer {
     [DllImport("bthprops.cpl", SetLastError = true)]
     public static extern uint BluetoothSetServiceState(IntPtr hRadio, ref BLUETOOTH_DEVICE_INFO pbtdi, ref Guid pGuidService, uint dwServiceFlags);
 
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    public static extern uint BluetoothRemoveDevice(ref ulong pAddress);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr handle);
 
@@ -133,15 +136,52 @@ public class WiiUBluetoothPairer {
         return radios;
     }
 
+    public static int ClearStaleNintendoBonds() {
+        int cleared = 0;
+        foreach (IntPtr hRadio in GetRadios()) {
+            var sp = new BLUETOOTH_DEVICE_SEARCH_PARAMS();
+            sp.Initialize();
+            sp.hRadio = hRadio;
+            sp.fReturnAuthenticated = true;
+            sp.fReturnRemembered = true;
+            sp.fReturnUnknown = false;
+            sp.fReturnConnected = false;
+            sp.fIssueInquiry = false;
+
+            var di = new BLUETOOTH_DEVICE_INFO();
+            di.Initialize();
+            IntPtr hFind = BluetoothFindFirstDevice(ref sp, ref di);
+            if (hFind != IntPtr.Zero) {
+                try {
+                    do {
+                        string name = di.szName ?? "";
+                        if (!di.fConnected && di.fRemembered &&
+                            (name.IndexOf("RVL-CNT", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             name.IndexOf("Nintendo", StringComparison.OrdinalIgnoreCase) >= 0)) {
+                            ulong addr = di.Address;
+                            uint rr = BluetoothRemoveDevice(ref addr);
+                            Console.WriteLine("  [Reset] Removed stale Windows Bluetooth bond for '" + name + "' (code=" + rr + ")");
+                            cleared++;
+                        }
+                    } while (BluetoothFindNextDevice(hFind, ref di));
+                } finally {
+                    BluetoothFindDeviceClose(hFind);
+                }
+            }
+            CloseHandle(hRadio);
+        }
+        return cleared;
+    }
+
     public static PairResult SearchAndPairOnce(IntPtr hRadio, bool verbose) {
         var result = new PairResult();
         var searchParams = new BLUETOOTH_DEVICE_SEARCH_PARAMS();
         searchParams.Initialize();
         searchParams.hRadio = hRadio;
-        searchParams.fReturnAuthenticated = true;
-        searchParams.fReturnRemembered = true;
+        searchParams.fReturnAuthenticated = false;
+        searchParams.fReturnRemembered = false;
         searchParams.fReturnUnknown = true;
-        searchParams.fReturnConnected = true;
+        searchParams.fReturnConnected = false;
         searchParams.fIssueInquiry = true;
         searchParams.cTimeoutMultiplier = 2; // ~2.56 seconds inquiry cycle
 
@@ -208,9 +248,29 @@ public class WiiUBluetoothPairer {
                     result.IsPrintableAscii = allAscii;
                     result.AsciiString = asciiSb.ToString();
 
+                    // If controller was previously remembered but NOT currently connected (e.g. user pressed red SYNC button
+                    // which wiped the controller's stored Link Key), remove the stale Windows bond first so
+                    // BluetoothAuthenticateDevice actually sends the 6-byte reversed-MAC PIN fresh.
+                    if (!devInfo.fConnected && devInfo.fRemembered) {
+                        ulong removeAddr = devInfo.Address;
+                        uint remRes = BluetoothRemoveDevice(ref removeAddr);
+                        Console.WriteLine("    [Pair] Cleared stale Windows bond first (BluetoothRemoveDevice=" + remRes + ")");
+                        System.Threading.Thread.Sleep(350);
+                        devInfo.fRemembered = false;
+                        devInfo.fAuthenticated = false;
+                    }
+
                     // Perform authentication with the 6-byte reversed MAC passkey
                     string passkey = passkeySb.ToString();
                     uint authRes = BluetoothAuthenticateDevice(IntPtr.Zero, hRadio, ref devInfo, passkey, 6);
+                    if (authRes == 1244 && !devInfo.fConnected) {
+                        ulong removeAddr = devInfo.Address;
+                        BluetoothRemoveDevice(ref removeAddr);
+                        System.Threading.Thread.Sleep(350);
+                        devInfo.fRemembered = false;
+                        devInfo.fAuthenticated = false;
+                        authRes = BluetoothAuthenticateDevice(IntPtr.Zero, hRadio, ref devInfo, passkey, 6);
+                    }
                     result.AuthErrorCode = authRes;
                     result.Authenticated = (authRes == 0 || authRes == 1244); // 0 = SUCCESS, 1244 = Already authenticated / remembered
 
@@ -291,7 +351,9 @@ if ($radios.Count -eq 0) {
     exit 1
 }
 
-Write-Host "Found $($radios.Count) active Bluetooth radio(s). Beginning scan loop (up to $TimeoutSeconds seconds)..."
+Write-Host "Found $($radios.Count) active Bluetooth radio(s). Clearing any stale disconnected bonds..."
+$null = [WiiUBluetoothPairer]::ClearStaleNintendoBonds()
+Write-Host "Beginning live inquiry scan loop (up to $TimeoutSeconds seconds)..."
 
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $foundResult = $null
@@ -325,11 +387,11 @@ if ($foundResult -and $foundResult.Found) {
     [System.IO.File]::WriteAllText($outFile, $foundResult.FullReport, [System.Text.Encoding]::UTF8)
     Write-Host "[+] Saved full technical PIN report to: $outFile`n" -ForegroundColor Green
 
-    # Launch WiitarThing check
-    $wiitarExe = "C:\ApolloProject\tools\WiitarThing\WiitarThing.exe"
-    if (Test-Path $wiitarExe) {
-        Write-Host "[*] WiitarThing is installed at: $wiitarExe" -ForegroundColor Green
-        Write-Host "    WiitarThing bridges this controller directly to ViGEmBus as an Xbox 360 controller!" -ForegroundColor Gray
+    # Check WiinUPro auto-sync readiness
+    $wiinExe = "C:\Program Files\WiinUPro\WiinUPro.exe"
+    if (Test-Path $wiinExe) {
+        Write-Host "[*] WiinUPro is installed at: $wiinExe" -ForegroundColor Green
+        Write-Host "    Apollo display watcher will auto-sync your WUP-005 into XInput Slot 0 with ProController_profile.wup!" -ForegroundColor Gray
     }
 } else {
     Write-Warning "`n[!] Controller inquiry scan timed out after $TimeoutSeconds seconds."
