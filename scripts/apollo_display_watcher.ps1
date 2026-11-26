@@ -330,6 +330,48 @@ public class WupSyncHelper {
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
     public static extern int CM_Get_Device_ID_ListW(string pszFilter, char[] Buffer, uint BufferLen, uint ulFlags);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SYSTEMTIME { public ushort wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BLUETOOTH_FIND_RADIO_PARAMS { public int dwSize; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BLUETOOTH_DEVICE_SEARCH_PARAMS {
+        public int dwSize;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnAuthenticated, fReturnRemembered, fReturnUnknown, fReturnConnected, fIssueInquiry;
+        public byte cTimeoutMultiplier;
+        public IntPtr hRadio;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct BLUETOOTH_DEVICE_INFO {
+        public int dwSize;
+        public ulong Address;
+        public uint ulClassofDevice;
+        [MarshalAs(UnmanagedType.Bool)] public bool fConnected, fRemembered, fAuthenticated;
+        public SYSTEMTIME stLastSeen, stLastUsed;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string szName;
+    }
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    public static extern IntPtr BluetoothFindFirstRadio(ref BLUETOOTH_FIND_RADIO_PARAMS p, out IntPtr hRadio);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    public static extern bool BluetoothFindRadioClose(IntPtr hFind);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    public static extern IntPtr BluetoothFindFirstDevice(ref BLUETOOTH_DEVICE_SEARCH_PARAMS p, ref BLUETOOTH_DEVICE_INFO d);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    public static extern bool BluetoothFindNextDevice(IntPtr hFind, ref BLUETOOTH_DEVICE_INFO d);
+
+    [DllImport("bthprops.cpl", SetLastError = true)]
+    public static extern bool BluetoothFindDeviceClose(IntPtr hFind);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr h);
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
 
@@ -351,38 +393,55 @@ public class WupSyncHelper {
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
-    public static bool IsWupConnected() {
+    public static string GetPresentWupHidId() {
         try {
-            uint len = 0;
-            if (CM_Get_Device_ID_List_SizeW(out len, "BTHENUM", 0x00000101) != 0 || len == 0) return false;
-            var buf = new char[len];
-            if (CM_Get_Device_ID_ListW("BTHENUM", buf, len, 0x00000101) != 0) return false;
-            string all = new string(buf);
-            string[] ids = all.Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries);
-
-            var keyConn = new DEVPROPKEY { fmtid = new Guid("83DA6326-97A6-4088-9453-A1923F573B29"), pid = 15 };
-            var keyName = new DEVPROPKEY { fmtid = new Guid("B725F130-47EF-101A-A5F1-02608C9EEBAC"), pid = 10 };
-
-            foreach (string id in ids) {
-                if (id.IndexOf("DEV_", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                uint devInst = 0;
-                if (CM_Locate_DevNodeW(out devInst, id, 0) != 0) continue;
-
-                uint pType = 0, sz = 512;
-                byte[] nBuf = new byte[sz];
-                if (CM_Get_DevNode_PropertyW(devInst, ref keyName, out pType, nBuf, ref sz, 0) == 0 && sz > 2) {
-                    string name = Encoding.Unicode.GetString(nBuf, 0, (int)sz - 2);
-                    if (name.IndexOf("Nintendo RVL", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        uint cType = 0, cSz = 4;
-                        byte[] cBuf = new byte[4];
-                        if (CM_Get_DevNode_PropertyW(devInst, ref keyConn, out cType, cBuf, ref cSz, 0) == 0 && cSz >= 1) {
-                            if (cBuf[0] != 0) return true;
+            // 1. Fast kernel Bluetooth state check (<5ms, zero RF inquiry)
+            bool btConn = false;
+            var rp = new BLUETOOTH_FIND_RADIO_PARAMS { dwSize = Marshal.SizeOf(typeof(BLUETOOTH_FIND_RADIO_PARAMS)) };
+            IntPtr hRadio;
+            IntPtr hFindR = BluetoothFindFirstRadio(ref rp, out hRadio);
+            if (hFindR != IntPtr.Zero) {
+                BluetoothFindRadioClose(hFindR);
+                var sp = new BLUETOOTH_DEVICE_SEARCH_PARAMS {
+                    dwSize = Marshal.SizeOf(typeof(BLUETOOTH_DEVICE_SEARCH_PARAMS)),
+                    fReturnAuthenticated = true, fReturnRemembered = true, fReturnUnknown = false, fReturnConnected = true,
+                    fIssueInquiry = false, cTimeoutMultiplier = 0, hRadio = hRadio
+                };
+                var di = new BLUETOOTH_DEVICE_INFO { dwSize = Marshal.SizeOf(typeof(BLUETOOTH_DEVICE_INFO)) };
+                IntPtr hDev = BluetoothFindFirstDevice(ref sp, ref di);
+                if (hDev != IntPtr.Zero) {
+                    do {
+                        if (di.szName != null && di.szName.IndexOf("Nintendo RVL", StringComparison.OrdinalIgnoreCase) >= 0 && di.fConnected) {
+                            btConn = true;
+                            break;
                         }
-                    }
+                        di = new BLUETOOTH_DEVICE_INFO { dwSize = Marshal.SizeOf(typeof(BLUETOOTH_DEVICE_INFO)) };
+                    } while (BluetoothFindNextDevice(hDev, ref di));
+                    BluetoothFindDeviceClose(hDev);
+                }
+                CloseHandle(hRadio);
+            }
+            if (!btConn) return "";
+
+            // 2. Confirm HID child devnode (VID_057E PID_0330) is PRESENT via CM_GETIDLIST_FILTER_PRESENT (0x100)
+            //    This ensures Windows PnP finished creating the HID interface BEFORE WiinUPro launches.
+            uint len = 0;
+            if (CM_Get_Device_ID_List_SizeW(out len, null, 0x00000100) != 0 || len == 0) return "";
+            var buf = new char[len];
+            if (CM_Get_Device_ID_ListW(null, buf, len, 0x00000100) != 0) return "";
+            foreach (string id in new string(buf).Split(new char[] { '\0' }, StringSplitOptions.RemoveEmptyEntries)) {
+                if (id.StartsWith("HID\\", StringComparison.OrdinalIgnoreCase) &&
+                    id.IndexOf("057E", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    id.IndexOf("0330", StringComparison.OrdinalIgnoreCase) >= 0) {
+                    return id;
                 }
             }
         } catch {}
-        return false;
+        return "";
+    }
+
+    public static bool IsWupConnected() {
+        return !string.IsNullOrEmpty(GetPresentWupHidId());
     }
 
     public static void CloseProcessGraceful(uint targetPid) {
@@ -507,9 +566,10 @@ function Resync-WiinUPro {
     }
 }
 
-$script:lastWupConnected = [WupSyncHelper]::IsWupConnected()
+$script:lastWupHidId = [WupSyncHelper]::GetPresentWupHidId()
+$script:lastWupConnected = -not [string]::IsNullOrEmpty($script:lastWupHidId)
 $script:wupTickCount = 0
-Log-Watcher "[WUP-005] Initial Bluetooth state: Connected=$($script:lastWupConnected)"
+Log-Watcher "[WUP-005] Initial Bluetooth+HID state: Connected=$($script:lastWupConnected) HidId=$($script:lastWupHidId)"
 
 # -- Watched log files & per-instance state -------------------------------------
 $watchedConfigs = @(
@@ -1287,17 +1347,24 @@ while ($true) {
         Log-Watcher "[RECONCILE-LOOP-ERR] $_"
     }
 
-    # -- WUP-005 Bluetooth Auto-Resync (every ~300ms, <5ms cfgmgr32 check) ----
+    # -- WUP-005 Bluetooth + HID Auto-Resync (every ~300ms, <5ms native check) -
     try {
         $script:wupTickCount++
         if ($script:wupTickCount -ge 2) {
             $script:wupTickCount = 0
-            $wupNow = [WupSyncHelper]::IsWupConnected()
-            if ($wupNow -and -not $script:lastWupConnected) {
+            $wupHidNow = [WupSyncHelper]::GetPresentWupHidId()
+            $wupNow = -not [string]::IsNullOrEmpty($wupHidNow)
+            if ($wupNow -and (-not $script:lastWupConnected)) {
                 $script:lastWupConnected = $true
-                Resync-WiinUPro -Reason "Bluetooth False -> True"
+                $script:lastWupHidId = $wupHidNow
+                Resync-WiinUPro -Reason "Bluetooth+HID False -> True ($wupHidNow)"
+            } elseif ($wupNow -and ($wupHidNow -ne $script:lastWupHidId)) {
+                $oldHid = $script:lastWupHidId
+                $script:lastWupHidId = $wupHidNow
+                Resync-WiinUPro -Reason "HID instance changed ($oldHid -> $wupHidNow)"
             } elseif (-not $wupNow -and $script:lastWupConnected) {
                 $script:lastWupConnected = $false
+                $script:lastWupHidId = ""
                 Log-Watcher "[WUP-005] Bluetooth controller turned OFF / disconnected (True -> False)"
             } elseif ($wupNow -and -not (Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)) {
                 Resync-WiinUPro -Reason "Connected but WiinUPro not running"

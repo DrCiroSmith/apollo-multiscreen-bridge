@@ -5,7 +5,8 @@
 [CmdletBinding()]
 param(
     [int]$TimeoutSeconds = 45,
-    [switch]$VerboseScan
+    [switch]$VerboseScan,
+    [switch]$ForceUnpair
 )
 
 $ErrorActionPreference = "Stop"
@@ -178,8 +179,8 @@ public class WiiUBluetoothPairer {
         var searchParams = new BLUETOOTH_DEVICE_SEARCH_PARAMS();
         searchParams.Initialize();
         searchParams.hRadio = hRadio;
-        searchParams.fReturnAuthenticated = false;
-        searchParams.fReturnRemembered = false;
+        searchParams.fReturnAuthenticated = true;
+        searchParams.fReturnRemembered = true;
         searchParams.fReturnUnknown = true;
         searchParams.fReturnConnected = false;
         searchParams.fIssueInquiry = true;
@@ -207,6 +208,17 @@ public class WiiUBluetoothPairer {
                 // Check for Nintendo RVL device (Wii U Pro Controller identifies as RVL-CNT-01-UC or Nintendo RVL-*)
                 if (name.IndexOf("RVL-CNT", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     name.IndexOf("Nintendo", StringComparison.OrdinalIgnoreCase) >= 0) {
+
+                    // If already remembered in Windows, ONLY treat as live SYNC mode if inquiry saw it within last 20s
+                    if (devInfo.fRemembered && !devInfo.fConnected) {
+                        var seen = new DateTime(
+                            devInfo.stLastSeen.wYear, devInfo.stLastSeen.wMonth, devInfo.stLastSeen.wDay,
+                            devInfo.stLastSeen.wHour, devInfo.stLastSeen.wMinute, devInfo.stLastSeen.wSecond,
+                            DateTimeKind.Utc);
+                        if ((DateTime.UtcNow - seen).TotalSeconds > 20) {
+                            continue;
+                        }
+                    }
 
                     result.Found = true;
                     result.DeviceName = name;
@@ -351,8 +363,12 @@ if ($radios.Count -eq 0) {
     exit 1
 }
 
-Write-Host "Found $($radios.Count) active Bluetooth radio(s). Clearing any stale disconnected bonds..."
-$null = [WiiUBluetoothPairer]::ClearStaleNintendoBonds()
+if ($ForceUnpair) {
+    Write-Host "Found $($radios.Count) active Bluetooth radio(s). Clearing any stale disconnected bonds (-ForceUnpair)..."
+    $null = [WiiUBluetoothPairer]::ClearStaleNintendoBonds()
+} else {
+    Write-Host "Found $($radios.Count) active Bluetooth radio(s). Preserving sleeping bonds unless live SYNC inquiry is detected..."
+}
 Write-Host "Beginning live inquiry scan loop (up to $TimeoutSeconds seconds)..."
 
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
