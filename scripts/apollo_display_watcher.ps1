@@ -432,6 +432,9 @@ public class WupSyncHelper {
     [DllImport("xinput1_4.dll")]
     public static extern uint XInputGetState(uint dwUserIndex, ref XINPUT_STATE pState);
 
+    private static volatile bool _guideMonitorStarted = false;
+    private static volatile bool _guideLatched = false;
+
     public static bool IsGuidePressed() {
         try {
             for (uint i = 0; i < 4; i++) {
@@ -441,6 +444,32 @@ public class WupSyncHelper {
                 }
             }
         } catch {}
+        return false;
+    }
+
+    public static void StartGuideMonitor() {
+        if (_guideMonitorStarted) return;
+        _guideMonitorStarted = true;
+        Thread t = new Thread(() => {
+            bool prev = false;
+            while (true) {
+                bool cur = IsGuidePressed();
+                if (cur && !prev) {
+                    _guideLatched = true;
+                }
+                prev = cur;
+                Thread.Sleep(40);
+            }
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    public static bool ConsumeGuideLatch() {
+        if (_guideLatched) {
+            _guideLatched = false;
+            return true;
+        }
         return false;
     }
 
@@ -682,6 +711,7 @@ $script:lastWupConnected = -not [string]::IsNullOrEmpty($script:lastWupHidId)
 $script:wupTickCount = 0
 $script:lastGuidePressed = $false
 $script:lastBigPicLaunch = [DateTime]::MinValue
+[WupSyncHelper]::StartGuideMonitor()
 Log-Watcher "[WUP-005] Initial Bluetooth+HID state: Connected=$($script:lastWupConnected) HidId=$($script:lastWupHidId)"
 
 # Config4 (Apollo-Main Mirror) Optimus auto-heal state
@@ -689,6 +719,7 @@ $config4LogInfo = @{ Name = "Apollo-Main Mirror"; Log = "C:\ApolloProject\Apollo
 if (Test-Path $config4LogInfo.Log) { $config4LogInfo.LastPos = (Get-Item $config4LogInfo.Log).Length }
 $script:lastConfig4Heal = [DateTime]::MinValue
 $script:config4FocusAt = [DateTime]::MinValue
+$script:config4FocusUntil = [DateTime]::MinValue
 
 # -- Watched log files & per-instance state -------------------------------------
 $watchedConfigs = @(
@@ -1466,13 +1497,12 @@ while ($true) {
         Log-Watcher "[RECONCILE-LOOP-ERR] $_"
     }
 
-    # -- WUP-005 Bluetooth + HID Auto-Resync (every ~300ms, <5ms native check) -
+    # -- WUP-005 Bluetooth + HID Auto-Resync + 40ms Latched Guide Focus --------
     try {
         # Guide/Home button -> focus Steam Big Picture if unfocused (and no game running), or launch it if closed
-        $guideNow = [WupSyncHelper]::IsGuidePressed()
-        if ($guideNow -and (-not $script:lastGuidePressed)) {
+        if ([WupSyncHelper]::ConsumeGuideLatch()) {
             $nowGuide = Get-Date
-            if (($nowGuide - $script:lastBigPicLaunch).TotalSeconds -ge 3) {
+            if (($nowGuide - $script:lastBigPicLaunch).TotalSeconds -ge 2) {
                 $runningAppId = 0
                 try {
                     $steamReg = Get-ItemProperty "HKCU:\Software\Valve\Steam" -Name "RunningAppID" -ErrorAction SilentlyContinue
@@ -1495,7 +1525,6 @@ while ($true) {
                 }
             }
         }
-        $script:lastGuidePressed = $guideNow
     } catch {
         Log-Watcher "[GUIDE-LOOP-ERR] $_"
     }
@@ -1512,12 +1541,14 @@ while ($true) {
                     if (Test-Path $config4LogInfo.Log) { $config4LogInfo.LastPos = (Get-Item $config4LogInfo.Log).Length }
                     break
                 }
-            } elseif ($c4l -match "Session resuming for app \[Steam Big Picture\]|steam\.exe.*-bigpicture") {
-                $script:config4FocusAt = (Get-Date).AddMilliseconds(900)
+            } elseif ($c4l -match "Session resuming for app \[Steam Big Picture\]|steam\.exe.*-bigpicture|CLIENT CONNECTED") {
+                $nowFocusReq = Get-Date
+                $script:config4FocusAt = $nowFocusReq.AddMilliseconds(500)
+                $script:config4FocusUntil = $nowFocusReq.AddSeconds(18)
             }
         }
-        if ($script:config4FocusAt -and $script:config4FocusAt -ne [DateTime]::MinValue -and (Get-Date) -ge $script:config4FocusAt) {
-            $script:config4FocusAt = [DateTime]::MinValue
+        $nowC4 = Get-Date
+        if ($script:config4FocusAt -and $script:config4FocusAt -ne [DateTime]::MinValue -and $nowC4 -ge $script:config4FocusAt) {
             $runningAppId = 0
             try {
                 $steamReg = Get-ItemProperty "HKCU:\Software\Valve\Steam" -Name "RunningAppID" -ErrorAction SilentlyContinue
@@ -1527,7 +1558,20 @@ while ($true) {
                 $bpSt = [WupSyncHelper]::FocusOrCheckBigPicture($true)
                 if ($bpSt -eq 1) {
                     Log-Watcher "[Apollo-Main Mirror] Auto-focused Steam Big Picture Mode on connect"
+                    $script:config4FocusAt = [DateTime]::MinValue
+                    $script:config4FocusUntil = [DateTime]::MinValue
+                } elseif ($bpSt -eq 2) {
+                    $script:config4FocusAt = [DateTime]::MinValue
+                    $script:config4FocusUntil = [DateTime]::MinValue
+                } elseif ($script:config4FocusUntil -ne [DateTime]::MinValue -and $nowC4 -lt $script:config4FocusUntil) {
+                    $script:config4FocusAt = $nowC4.AddMilliseconds(750)
+                } else {
+                    $script:config4FocusAt = [DateTime]::MinValue
+                    $script:config4FocusUntil = [DateTime]::MinValue
                 }
+            } else {
+                $script:config4FocusAt = [DateTime]::MinValue
+                $script:config4FocusUntil = [DateTime]::MinValue
             }
         }
     } catch {
