@@ -93,7 +93,7 @@ foreach ($p in $profiles) {
 
     $normalizedDevices = @()
     foreach ($dev in $knownDevices.Values) {
-        $normalizedDevices += [PSCustomObject]@{
+        $devObj = [ordered]@{
             name                       = [string]$dev.name
             cert                       = [string]$dev.cert
             uuid                       = [string]$dev.uuid
@@ -102,6 +102,12 @@ foreach ($p in $profiles) {
             allow_client_commands      = $true
             enable_legacy_ordering     = $true
         }
+        if ($null -ne $dev.perm) {
+            $devObj["perm"] = $dev.perm
+        } elseif ($p.Dir -like "*\config4") {
+            $devObj["perm"] = 119480064
+        }
+        $normalizedDevices += [PSCustomObject]$devObj
     }
 
     $stateObj = [PSCustomObject]@{
