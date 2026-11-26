@@ -305,9 +305,12 @@ if (-not ([System.Management.Automation.PSTypeName]'DisplayWatcherHelper').Type)
 
 $wupHelperCode = @"
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 public class WupSyncHelper {
     [StructLayout(LayoutKind.Sequential)]
@@ -604,6 +607,184 @@ public class WupSyncHelper {
         t.Start();
         t.Join();
     }
+
+    // --- HID 0x3D Enforcer + ScpVBus Zombie Cleaner + Unelevated Launcher ---
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SP_DEVICE_INTERFACE_DATA { public uint cbSize; public Guid InterfaceClassGuid; public uint Flags; public IntPtr Reserved; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO_WUP {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION_WUP { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern SafeFileHandle CreateFile(string fn, uint acc, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool ReadFile(SafeFileHandle h, byte[] buf, uint n, out uint read, IntPtr ov);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CancelIoEx(SafeFileHandle h, IntPtr ov);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inB, uint inSz, byte[] outB, uint outSz, out uint ret, IntPtr ov);
+
+    [DllImport("hid.dll", SetLastError = true)]
+    public static extern bool HidD_SetOutputReport(SafeFileHandle h, byte[] buf, uint n);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr h, uint f);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern bool SetupDiEnumDeviceInterfaces(IntPtr d, IntPtr i, ref Guid g, uint idx, ref SP_DEVICE_INTERFACE_DATA did);
+
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr d, ref SP_DEVICE_INTERFACE_DATA did, byte[] buf, uint sz, out uint req, IntPtr devInfo);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    public static extern bool SetupDiDestroyDeviceInfoList(IntPtr d);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetShellWindow();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool OpenProcessToken(IntPtr proc, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern bool DuplicateTokenEx(IntPtr existingToken, uint access, IntPtr attrs, int impLevel, int tokenType, out IntPtr newToken);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags, string appName, string cmdLine, uint flags, IntPtr env, string curDir, ref STARTUPINFO_WUP si, out PROCESS_INFORMATION_WUP pi);
+
+    // Returns: 0 = already 0x3D/0x34/0x35, 1 = switched from 0x30 -> 0x3D, 2 = idle/timeout, -1 = open/write error
+    public static int CheckAndFixWupHidMode(string hidInstanceId, bool forceSend) {
+        if (string.IsNullOrEmpty(hidInstanceId)) return -1;
+        string devPath = "\\\\?\\" + hidInstanceId.ToLower().Replace("\\", "#") + "#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        SafeFileHandle h = null;
+        try {
+            h = CreateFile(devPath, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+            if (h.IsInvalid) return -1;
+            if (!forceSend) {
+                byte[] buf = new byte[22];
+                uint rd = 0;
+                var task = Task.Run(() => ReadFile(h, buf, 22, out rd, IntPtr.Zero));
+                if (!task.Wait(45)) {
+                    try { CancelIoEx(h, IntPtr.Zero); } catch {}
+                    return 2;
+                }
+                if (rd > 0 && (buf[0] == 0x3D || buf[0] == 0x34 || buf[0] == 0x35)) {
+                    return 0;
+                }
+            }
+            byte[] rpt = new byte[22];
+            rpt[0] = 0x12; rpt[1] = 0x04; rpt[2] = 0x3D;
+            bool ok = HidD_SetOutputReport(h, rpt, 22);
+            return ok ? 1 : -1;
+        } catch {
+            return -1;
+        } finally {
+            if (h != null && !h.IsInvalid) { try { h.Close(); } catch {} }
+        }
+    }
+
+    public static int UnplugStaleScpSlots() {
+        int unplugged = 0;
+        SafeFileHandle h = null;
+        try {
+            Guid g = new Guid("F679F562-3164-42CE-A4DB-E7DDBE723909");
+            IntPtr devs = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
+            if (devs == IntPtr.Zero || devs == new IntPtr(-1)) return 0;
+            string busPath = null;
+            try {
+                var did = new SP_DEVICE_INTERFACE_DATA { cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA)) };
+                if (SetupDiEnumDeviceInterfaces(devs, IntPtr.Zero, ref g, 0, ref did)) {
+                    uint req = 0;
+                    SetupDiGetDeviceInterfaceDetail(devs, ref did, null, 0, out req, IntPtr.Zero);
+                    if (req > 0) {
+                        byte[] dbuf = new byte[req];
+                        BitConverter.GetBytes(IntPtr.Size == 8 ? 8 : 6).CopyTo(dbuf, 0);
+                        if (SetupDiGetDeviceInterfaceDetail(devs, ref did, dbuf, req, out req, IntPtr.Zero)) {
+                            busPath = Encoding.Unicode.GetString(dbuf, 4, (int)req - 4).TrimEnd('\0');
+                        }
+                    }
+                }
+            } finally {
+                SetupDiDestroyDeviceInfoList(devs);
+            }
+            if (string.IsNullOrEmpty(busPath)) return 0;
+            h = CreateFile(busPath, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0x40000000u, IntPtr.Zero);
+            if (h.IsInvalid) return 0;
+            for (int serial = 1; serial <= 4; serial++) {
+                byte[] buf = new byte[16];
+                BitConverter.GetBytes(16).CopyTo(buf, 0);
+                BitConverter.GetBytes(serial).CopyTo(buf, 4);
+                uint ret = 0;
+                if (DeviceIoControl(h, 0x002A4004u, buf, 16, buf, 16, out ret, IntPtr.Zero)) unplugged++;
+            }
+        } catch {} finally {
+            if (h != null && !h.IsInvalid) { try { h.Close(); } catch {} }
+        }
+        return unplugged;
+    }
+
+    // Returns [connectedMask, slot0Pkt, otherPktSum]
+    public static long[] GetXInputSlotHealth() {
+        long mask = 0, s0 = 0, rest = 0;
+        try {
+            for (uint i = 0; i < 4; i++) {
+                var st = new XINPUT_STATE();
+                if (XInputGetState(i, ref st) == 0) {
+                    mask |= (1L << (int)i);
+                    if (i == 0) s0 = st.dwPacketNumber;
+                    else rest += st.dwPacketNumber;
+                }
+            }
+        } catch {}
+        return new long[] { mask, s0, rest };
+    }
+
+    public static int LaunchProcessUnelevated(string exePath, string workDir, short showCmd) {
+        IntPtr hShell = IntPtr.Zero, hTok = IntPtr.Zero, hPrim = IntPtr.Zero;
+        PROCESS_INFORMATION_WUP pi = new PROCESS_INFORMATION_WUP();
+        try {
+            IntPtr shellWnd = GetShellWindow();
+            uint shellPid = 0;
+            if (shellWnd != IntPtr.Zero) GetWindowThreadProcessId(shellWnd, out shellPid);
+            if (shellPid == 0) {
+                var exps = Process.GetProcessesByName("explorer");
+                if (exps.Length > 0) shellPid = (uint)exps[0].Id;
+            }
+            if (shellPid == 0) return 0;
+            hShell = OpenProcess(0x0400u, false, shellPid);
+            if (hShell == IntPtr.Zero) return 0;
+            if (!OpenProcessToken(hShell, 0x0002u, out hTok)) return 0;
+            if (!DuplicateTokenEx(hTok, 0x02000000u, IntPtr.Zero, 2, 1, out hPrim)) return 0;
+            var si = new STARTUPINFO_WUP();
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFO_WUP));
+            si.dwFlags = 1;
+            si.wShowWindow = showCmd;
+            string cmd = "\"" + exePath + "\"";
+            if (!CreateProcessWithTokenW(hPrim, 0, exePath, cmd, 0x00000010u, IntPtr.Zero, workDir, ref si, out pi)) return 0;
+            return pi.dwProcessId;
+        } catch {
+            return 0;
+        } finally {
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            if (hPrim != IntPtr.Zero) CloseHandle(hPrim);
+            if (hTok != IntPtr.Zero) CloseHandle(hTok);
+            if (hShell != IntPtr.Zero) CloseHandle(hShell);
+        }
+    }
 }
 "@
 
@@ -690,17 +871,29 @@ function Resync-WiinUPro {
         } catch {}
     }
 
+    $unplugged = [WupSyncHelper]::UnplugStaleScpSlots()
+    if ($unplugged -gt 0) { Log-Watcher "  [WUP-005] Cleared ScpVBus virtual slots ($unplugged)" }
+
     Ensure-WupPrefsSeeded
     Start-Sleep -Milliseconds 300
 
     try {
-        $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
-        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine               = "`"$wiinExe`""
-            CurrentDirectory          = "C:\Program Files\WiinUPro"
-            ProcessStartupInformation = $si
+        $unelPid = [WupSyncHelper]::LaunchProcessUnelevated($wiinExe, "C:\Program Files\WiinUPro", 7)
+        if ($unelPid -gt 0) {
+            $script:wupLastLaunch = Get-Date
+            $script:wupForce3dAt = $script:wupLastLaunch.AddMilliseconds(2200)
+            Log-Watcher "  [WUP-005] Relaunched WiinUPro UNELEVATED PID=$unelPid"
+        } else {
+            $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
+            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine               = "`"$wiinExe`""
+                CurrentDirectory          = "C:\Program Files\WiinUPro"
+                ProcessStartupInformation = $si
+            }
+            $script:wupLastLaunch = Get-Date
+            $script:wupForce3dAt = $script:wupLastLaunch.AddMilliseconds(2200)
+            Log-Watcher "  [WUP-005] Relaunched WiinUPro fallback PID=$($r.ProcessId) ReturnValue=$($r.ReturnValue)"
         }
-        Log-Watcher "  [WUP-005] Relaunched WiinUPro PID=$($r.ProcessId) ReturnValue=$($r.ReturnValue)"
     } catch {
         Log-Watcher "  [WUP-005-ERR] Relaunch failed: $_"
     }
@@ -708,6 +901,10 @@ function Resync-WiinUPro {
 
 $script:lastWupHidId = [WupSyncHelper]::GetPresentWupHidId()
 $script:lastWupConnected = -not [string]::IsNullOrEmpty($script:lastWupHidId)
+$script:wupMissingSince = [DateTime]::MinValue
+$script:wupLastLaunch = Get-Date
+$script:wupForce3dAt = if ($script:lastWupConnected) { (Get-Date).AddMilliseconds(1500) } else { [DateTime]::MinValue }
+$script:wupHidCheckTick = 0
 $script:wupTickCount = 0
 $script:lastGuidePressed = $false
 $script:lastBigPicLaunch = [DateTime]::MinValue
@@ -1514,6 +1711,8 @@ while ($true) {
                         $script:lastBigPicLaunch = $nowGuide
                         try {
                             Start-Process "explorer.exe" -ArgumentList "steam://open/bigpicture" -WindowStyle Hidden -ErrorAction SilentlyContinue
+                            $script:config4FocusAt = $nowGuide.AddMilliseconds(1500)
+                            $script:config4FocusUntil = $nowGuide.AddSeconds(8)
                             Log-Watcher "[WUP-005] Guide/Home pressed -> launched Steam Big Picture (steam://open/bigpicture)"
                         } catch {
                             Log-Watcher "[WUP-005-ERR] Failed launching Big Picture: $_"
@@ -1584,20 +1783,71 @@ while ($true) {
             $script:wupTickCount = 0
             $wupHidNow = [WupSyncHelper]::GetPresentWupHidId()
             $wupNow = -not [string]::IsNullOrEmpty($wupHidNow)
+            $wupProcs = @(Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)
+
+            # Enforce single clean WiinUPro instance if user & watcher collided
+            if ($wupProcs.Count -gt 1) {
+                $keep = $wupProcs | Sort-Object StartTime | Select-Object -First 1
+                foreach ($extra in ($wupProcs | Where-Object { $_.Id -ne $keep.Id })) {
+                    try { Stop-Process -Id $extra.Id -Force -ErrorAction SilentlyContinue } catch {}
+                }
+                Log-Watcher "[WUP-005] Killed duplicate WiinUPro instance(s), kept PID=$($keep.Id)"
+                $wupProcs = @($keep)
+            }
+
             if ($wupNow -and (-not $script:lastWupConnected)) {
                 $script:lastWupConnected = $true
                 $script:lastWupHidId = $wupHidNow
+                $script:wupMissingSince = [DateTime]::MinValue
                 Resync-WiinUPro -Reason "Bluetooth+HID False -> True ($wupHidNow)"
             } elseif ($wupNow -and ($wupHidNow -ne $script:lastWupHidId)) {
                 $oldHid = $script:lastWupHidId
                 $script:lastWupHidId = $wupHidNow
+                $script:wupMissingSince = [DateTime]::MinValue
                 Resync-WiinUPro -Reason "HID instance changed ($oldHid -> $wupHidNow)"
             } elseif (-not $wupNow -and $script:lastWupConnected) {
                 $script:lastWupConnected = $false
                 $script:lastWupHidId = ""
+                $script:wupForce3dAt = [DateTime]::MinValue
                 Log-Watcher "[WUP-005] Bluetooth controller turned OFF / disconnected (True -> False)"
-            } elseif ($wupNow -and -not (Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue)) {
-                Resync-WiinUPro -Reason "Connected but WiinUPro not running"
+            } elseif ($wupNow -and $wupProcs.Count -eq 0) {
+                # User may have quit WiinUPro to manually restart it: clear any zombie ScpVBus slots immediately,
+                # and wait 2.0s before auto-relaunching so manual restart works cleanly too.
+                if ($script:wupMissingSince -eq [DateTime]::MinValue) {
+                    $script:wupMissingSince = Get-Date
+                    [void][WupSyncHelper]::UnplugStaleScpSlots()
+                } elseif (((Get-Date) - $script:wupMissingSince).TotalSeconds -ge 2.0) {
+                    $script:wupMissingSince = [DateTime]::MinValue
+                    Resync-WiinUPro -Reason "Connected but WiinUPro not running"
+                }
+            } elseif ($wupProcs.Count -gt 0) {
+                $script:wupMissingSince = [DateTime]::MinValue
+                if ($wupNow) {
+                    $nowWup = Get-Date
+                    if ($script:wupForce3dAt -ne [DateTime]::MinValue -and $nowWup -ge $script:wupForce3dAt) {
+                        $script:wupForce3dAt = [DateTime]::MinValue
+                        $fm = [WupSyncHelper]::CheckAndFixWupHidMode($wupHidNow, $true)
+                        Log-Watcher "[WUP-005] Post-connect 0x3D enforce result=$fm"
+                    }
+                    $script:wupHidCheckTick++
+                    if ($script:wupHidCheckTick -ge 5) {
+                        $script:wupHidCheckTick = 0
+                        # Check 1: Catch controller resetting to 0x30 (after wake, Win11 WriteFile drop, or manual WiinUPro restart)
+                        $hm = [WupSyncHelper]::CheckAndFixWupHidMode($wupHidNow, $false)
+                        if ($hm -eq 1) {
+                            Log-Watcher "[WUP-005] Detected HID non-0x3D report (0x30) -> switched RVL-CNT-01-UC to 0x3D via HidD_SetOutputReport"
+                        }
+                        # Check 2: Catch zombie ScpVBus slot (e.g. slot 0 orphaned & real controller pushed to slot 1+)
+                        if ($nowWup -ge $script:wupLastLaunch.AddSeconds(4)) {
+                            $xh = [WupSyncHelper]::GetXInputSlotHealth()
+                            $mask = $xh[0]
+                            if (($mask -gt 1 -and (($mask -band 1) -eq 0 -or ($mask -band 14) -ne 0)) -and ($nowWup -ge $script:wupLastLaunch.AddSeconds(6))) {
+                                Log-Watcher "[WUP-005] Detected stale/duplicate ScpVBus slot (mask=$mask, slot0Pkt=$($xh[1]), otherPkt=$($xh[2])) -> healing to Slot 0..."
+                                Resync-WiinUPro -Reason "Stale/duplicate ScpVBus slot cleanup"
+                            }
+                        }
+                    }
+                }
             }
         }
     } catch {

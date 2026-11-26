@@ -795,18 +795,114 @@ if (Test-Path $wiinUProBin) {
 
     $runningWiinUPro = Get-Process -Name "WiinUPro" -ErrorAction SilentlyContinue
     if (-not $runningWiinUPro) {
-        Write-Host "  [>] Launching WiinUPro Controller Bridge..." -ForegroundColor Cyan
-        # Launch detached via WMI with SW_SHOWMINNOACTIVE (7) so it survives script exit AND fires WPF Window_Loaded -> HideWindow() + Refresh() + AutoConnect()
-        $wiinStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
-        $wiinRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine               = "`"$wiinUProBin`""
-            CurrentDirectory          = "C:\Program Files\WiinUPro"
-            ProcessStartupInformation = $wiinStartup
+        Write-Host "  [>] Launching WiinUPro Controller Bridge (unelevated + clean ScpVBus)..." -ForegroundColor Cyan
+        $wupBridgeCode = @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public class WupBridgeHelper {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SP_DEVICE_INTERFACE_DATA { public uint cbSize; public Guid InterfaceClassGuid; public uint Flags; public IntPtr Reserved; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO_B {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION_B { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+    [DllImport("setupapi.dll", SetLastError = true)] public static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr h, uint f);
+    [DllImport("setupapi.dll", SetLastError = true)] public static extern bool SetupDiEnumDeviceInterfaces(IntPtr d, IntPtr i, ref Guid g, uint idx, ref SP_DEVICE_INTERFACE_DATA did);
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr d, ref SP_DEVICE_INTERFACE_DATA did, byte[] buf, uint sz, out uint req, IntPtr devInfo);
+    [DllImport("setupapi.dll", SetLastError = true)] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr d);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern SafeFileHandle CreateFile(string fn, uint acc, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inB, uint inSz, byte[] outB, uint outSz, out uint ret, IntPtr ov);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr proc, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] public static extern bool DuplicateTokenEx(IntPtr existingToken, uint access, IntPtr attrs, int impLevel, int tokenType, out IntPtr newToken);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags, string appName, string cmdLine, uint flags, IntPtr env, string curDir, ref STARTUPINFO_B si, out PROCESS_INFORMATION_B pi);
+
+    public static void UnplugAll() {
+        SafeFileHandle h = null;
+        try {
+            Guid g = new Guid("F679F562-3164-42CE-A4DB-E7DDBE723909");
+            IntPtr devs = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
+            if (devs == IntPtr.Zero || devs == new IntPtr(-1)) return;
+            string busPath = null;
+            try {
+                var did = new SP_DEVICE_INTERFACE_DATA { cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA)) };
+                if (SetupDiEnumDeviceInterfaces(devs, IntPtr.Zero, ref g, 0, ref did)) {
+                    uint req = 0; SetupDiGetDeviceInterfaceDetail(devs, ref did, null, 0, out req, IntPtr.Zero);
+                    if (req > 0) {
+                        byte[] dbuf = new byte[req];
+                        BitConverter.GetBytes(IntPtr.Size == 8 ? 8 : 6).CopyTo(dbuf, 0);
+                        if (SetupDiGetDeviceInterfaceDetail(devs, ref did, dbuf, req, out req, IntPtr.Zero))
+                            busPath = Encoding.Unicode.GetString(dbuf, 4, (int)req - 4).TrimEnd('\0');
+                    }
+                }
+            } finally { SetupDiDestroyDeviceInfoList(devs); }
+            if (string.IsNullOrEmpty(busPath)) return;
+            h = CreateFile(busPath, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0x40000000u, IntPtr.Zero);
+            if (h.IsInvalid) return;
+            for (int s = 1; s <= 4; s++) {
+                byte[] b = new byte[16]; BitConverter.GetBytes(16).CopyTo(b, 0); BitConverter.GetBytes(s).CopyTo(b, 4);
+                uint ret = 0; DeviceIoControl(h, 0x002A4004u, b, 16, b, 16, out ret, IntPtr.Zero);
+            }
+        } catch {} finally { if (h != null && !h.IsInvalid) { try { h.Close(); } catch {} } }
+    }
+
+    public static int LaunchUnelevated(string exePath, string workDir) {
+        IntPtr hShell = IntPtr.Zero, hTok = IntPtr.Zero, hPrim = IntPtr.Zero;
+        PROCESS_INFORMATION_B pi = new PROCESS_INFORMATION_B();
+        try {
+            uint shellPid = 0;
+            IntPtr sw = GetShellWindow();
+            if (sw != IntPtr.Zero) GetWindowThreadProcessId(sw, out shellPid);
+            if (shellPid == 0) { var exps = Process.GetProcessesByName("explorer"); if (exps.Length > 0) shellPid = (uint)exps[0].Id; }
+            if (shellPid == 0) return 0;
+            hShell = OpenProcess(0x0400u, false, shellPid); if (hShell == IntPtr.Zero) return 0;
+            if (!OpenProcessToken(hShell, 0x0002u, out hTok)) return 0;
+            if (!DuplicateTokenEx(hTok, 0x02000000u, IntPtr.Zero, 2, 1, out hPrim)) return 0;
+            var si = new STARTUPINFO_B { cb = Marshal.SizeOf(typeof(STARTUPINFO_B)), dwFlags = 1, wShowWindow = 7 };
+            if (!CreateProcessWithTokenW(hPrim, 0, exePath, "\"" + exePath + "\"", 0x00000010u, IntPtr.Zero, workDir, ref si, out pi)) return 0;
+            return pi.dwProcessId;
+        } catch { return 0; } finally {
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+            if (hPrim != IntPtr.Zero) CloseHandle(hPrim);
+            if (hTok != IntPtr.Zero) CloseHandle(hTok);
+            if (hShell != IntPtr.Zero) CloseHandle(hShell);
         }
-        if ($wiinRes.ReturnValue -eq 0) {
-            Write-Host "  [+] WiinUPro Controller Bridge active (PID: $($wiinRes.ProcessId))." -ForegroundColor Green
-        } else {
-            Write-Warning "  [!] Failed to launch WiinUPro (code $($wiinRes.ReturnValue))."
+    }
+}
+"@
+        try {
+            if (-not ([System.Management.Automation.PSTypeName]'WupBridgeHelper').Type) {
+                Add-Type -TypeDefinition $wupBridgeCode -ErrorAction Stop
+            }
+            [WupBridgeHelper]::UnplugAll()
+            $unelPid = [WupBridgeHelper]::LaunchUnelevated($wiinUProBin, "C:\Program Files\WiinUPro")
+            if ($unelPid -gt 0) {
+                Write-Host "  [+] WiinUPro Controller Bridge active UNELEVATED (PID: $unelPid)." -ForegroundColor Green
+            } else {
+                $wiinStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
+                $wiinRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                    CommandLine               = "`"$wiinUProBin`""
+                    CurrentDirectory          = "C:\Program Files\WiinUPro"
+                    ProcessStartupInformation = $wiinStartup
+                }
+                Write-Host "  [+] WiinUPro Controller Bridge active fallback (PID: $($wiinRes.ProcessId))." -ForegroundColor Green
+            }
+        } catch {
+            Write-Warning "  [!] Failed to launch WiinUPro: $_"
         }
     } else {
         Write-Host "  [+] WiinUPro Controller Bridge already running (PID: $($runningWiinUPro[0].Id))." -ForegroundColor Green
