@@ -390,6 +390,57 @@ public class WupSyncHelper {
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XINPUT_GAMEPAD { public ushort wButtons; public byte bLeftTrigger, bRightTrigger; public short sThumbLX, sThumbLY, sThumbRX, sThumbRY; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct XINPUT_STATE { public uint dwPacketNumber; public XINPUT_GAMEPAD Gamepad; }
+
+    [DllImport("xinput1_4.dll")]
+    public static extern uint XInputGetState(uint dwUserIndex, ref XINPUT_STATE pState);
+
+    public static bool IsGuidePressed() {
+        try {
+            for (uint i = 0; i < 4; i++) {
+                var st = new XINPUT_STATE();
+                if (XInputGetState(i, ref st) == 0 && (st.Gamepad.wButtons & 0x0400) != 0) {
+                    return true;
+                }
+            }
+        } catch {}
+        return false;
+    }
+
+    public static bool IsSteamBigPictureOpen() {
+        bool found = false;
+        try {
+            Thread t = new Thread(() => {
+                IntPtr hDesk = OpenDesktop("Default", 0, false, 0x01FF);
+                if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+                EnumWindows((hWnd, lParam) => {
+                    if (!IsWindowVisible(hWnd)) return true;
+                    var sb = new StringBuilder(256);
+                    GetWindowText(hWnd, sb, 256);
+                    if (sb.ToString().IndexOf("Big Picture", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        found = true;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+            });
+            t.Start();
+            t.Join();
+        } catch {}
+        return found;
+    }
+
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
@@ -569,7 +620,14 @@ function Resync-WiinUPro {
 $script:lastWupHidId = [WupSyncHelper]::GetPresentWupHidId()
 $script:lastWupConnected = -not [string]::IsNullOrEmpty($script:lastWupHidId)
 $script:wupTickCount = 0
+$script:lastGuidePressed = $false
+$script:lastBigPicLaunch = [DateTime]::MinValue
 Log-Watcher "[WUP-005] Initial Bluetooth+HID state: Connected=$($script:lastWupConnected) HidId=$($script:lastWupHidId)"
+
+# Config4 (Apollo-Main Mirror) Optimus auto-heal state
+$config4LogInfo = @{ Name = "Apollo-Main Mirror"; Log = "C:\ApolloProject\Apollo\config4\sunshine.log"; LastPos = 0L }
+if (Test-Path $config4LogInfo.Log) { $config4LogInfo.LastPos = (Get-Item $config4LogInfo.Log).Length }
+$script:lastConfig4Heal = [DateTime]::MinValue
 
 # -- Watched log files & per-instance state -------------------------------------
 $watchedConfigs = @(
@@ -1348,6 +1406,46 @@ while ($true) {
     }
 
     # -- WUP-005 Bluetooth + HID Auto-Resync (every ~300ms, <5ms native check) -
+    try {
+        # Guide/Home button -> open Steam Big Picture cleanly if not already open
+        $guideNow = [WupSyncHelper]::IsGuidePressed()
+        if ($guideNow -and (-not $script:lastGuidePressed)) {
+            $nowGuide = Get-Date
+            if (($nowGuide - $script:lastBigPicLaunch).TotalSeconds -ge 4) {
+                if (-not [WupSyncHelper]::IsSteamBigPictureOpen()) {
+                    $script:lastBigPicLaunch = $nowGuide
+                    try {
+                        Start-Process "explorer.exe" -ArgumentList "steam://open/bigpicture" -WindowStyle Hidden -ErrorAction SilentlyContinue
+                        Log-Watcher "[WUP-005] Guide/Home pressed -> launched Steam Big Picture (steam://open/bigpicture)"
+                    } catch {
+                        Log-Watcher "[WUP-005-ERR] Failed launching Big Picture: $_"
+                    }
+                }
+            }
+        }
+        $script:lastGuidePressed = $guideNow
+    } catch {
+        Log-Watcher "[GUIDE-LOOP-ERR] $_"
+    }
+
+    # Config4 (Apollo-Main Mirror) Optimus GPU-mux failover auto-heal
+    try {
+        $c4Lines = Read-NewLogLines $config4LogInfo
+        foreach ($c4l in $c4Lines) {
+            if ($c4l -match "Fatal: Unable to find display or encoder") {
+                if (((Get-Date) - $script:lastConfig4Heal).TotalSeconds -ge 15) {
+                    $script:lastConfig4Heal = Get-Date
+                    Log-Watcher "[Apollo-Main Mirror] Detected display/encoder mismatch (Optimus GPU switch) -> Restarting config4 cleanly..."
+                    Restart-SunshineInstance "config4\sunshine.conf" -webUiPort 48290
+                    if (Test-Path $config4LogInfo.Log) { $config4LogInfo.LastPos = (Get-Item $config4LogInfo.Log).Length }
+                    break
+                }
+            }
+        }
+    } catch {
+        Log-Watcher "[CONFIG4-HEAL-ERR] $_"
+    }
+
     try {
         $script:wupTickCount++
         if ($script:wupTickCount -ge 2) {

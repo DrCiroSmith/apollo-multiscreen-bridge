@@ -455,8 +455,8 @@ function Test-EncoderReady([string]$filePath, [string]$encoderType, [DateTime]$s
         $tail = Get-Content $filePath -Tail 2500 -ErrorAction SilentlyContinue
         if (-not $tail) { return $false }
 
-        $patH264 = if ($encoderType -eq "nvenc") { "Found H\.264 encoder:\s*h264_nvenc" } else { "Found H\.264 encoder:\s*h264_qsv" }
-        $patHEVC = if ($encoderType -eq "nvenc") { "Found HEVC encoder:\s*hevc_nvenc" } else { "Found HEVC encoder:\s*hevc_qsv" }
+        $patH264 = if ($encoderType -eq "nvenc") { "Found H\.264 encoder:\s*h264_nvenc" } else { "Found H\.264 encoder:\s*(h264_qsv|h264_nvenc)" }
+        $patHEVC = if ($encoderType -eq "nvenc") { "Found HEVC encoder:\s*hevc_nvenc" } else { "Found HEVC encoder:\s*(hevc_qsv|hevc_nvenc)" }
 
         $h264Line = $tail | Where-Object { $_ -match $patH264 } | Select-Object -Last 1
         $hevcLine = $tail | Where-Object { $_ -match $patHEVC } | Select-Object -Last 1
