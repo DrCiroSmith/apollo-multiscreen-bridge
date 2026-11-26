@@ -396,6 +396,27 @@ public class WupSyncHelper {
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
+
     [StructLayout(LayoutKind.Sequential)]
     public struct XINPUT_GAMEPAD { public ushort wButtons; public byte bLeftTrigger, bRightTrigger; public short sThumbLX, sThumbLY, sThumbRX, sThumbRY; }
 
@@ -418,27 +439,56 @@ public class WupSyncHelper {
     }
 
     public static bool IsSteamBigPictureOpen() {
-        bool found = false;
+        return FocusOrCheckBigPicture(false) != 0;
+    }
+
+    // Returns: 0 = not open, 1 = open in background (and brought to front if focusIfBehind), 2 = already foreground
+    public static int FocusOrCheckBigPicture(bool focusIfBehind) {
+        int status = 0;
         try {
             Thread t = new Thread(() => {
                 IntPtr hDesk = OpenDesktop("Default", 0, false, 0x01FF);
                 if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero) {
+                    var fgSb = new StringBuilder(256);
+                    GetWindowText(fg, fgSb, 256);
+                    if (fgSb.ToString().IndexOf("Big Picture", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        status = 2;
+                        if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+                        return;
+                    }
+                }
+                IntPtr bpHwnd = IntPtr.Zero;
                 EnumWindows((hWnd, lParam) => {
                     if (!IsWindowVisible(hWnd)) return true;
                     var sb = new StringBuilder(256);
                     GetWindowText(hWnd, sb, 256);
                     if (sb.ToString().IndexOf("Big Picture", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        found = true;
+                        bpHwnd = hWnd;
                         return false;
                     }
                     return true;
                 }, IntPtr.Zero);
+                if (bpHwnd != IntPtr.Zero) {
+                    status = 1;
+                    if (focusIfBehind) {
+                        if (IsIconic(bpHwnd)) ShowWindow(bpHwnd, 9);
+                        uint dummy = 0;
+                        uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
+                        uint curTid = GetCurrentThreadId();
+                        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
+                        BringWindowToTop(bpHwnd);
+                        SetForegroundWindow(bpHwnd);
+                        if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
+                    }
+                }
                 if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
             });
             t.Start();
             t.Join();
         } catch {}
-        return found;
+        return status;
     }
 
     [DllImport("user32.dll")]
@@ -1407,18 +1457,29 @@ while ($true) {
 
     # -- WUP-005 Bluetooth + HID Auto-Resync (every ~300ms, <5ms native check) -
     try {
-        # Guide/Home button -> open Steam Big Picture cleanly if not already open
+        # Guide/Home button -> focus Steam Big Picture if unfocused (and no game running), or launch it if closed
         $guideNow = [WupSyncHelper]::IsGuidePressed()
         if ($guideNow -and (-not $script:lastGuidePressed)) {
             $nowGuide = Get-Date
-            if (($nowGuide - $script:lastBigPicLaunch).TotalSeconds -ge 4) {
-                if (-not [WupSyncHelper]::IsSteamBigPictureOpen()) {
-                    $script:lastBigPicLaunch = $nowGuide
-                    try {
-                        Start-Process "explorer.exe" -ArgumentList "steam://open/bigpicture" -WindowStyle Hidden -ErrorAction SilentlyContinue
-                        Log-Watcher "[WUP-005] Guide/Home pressed -> launched Steam Big Picture (steam://open/bigpicture)"
-                    } catch {
-                        Log-Watcher "[WUP-005-ERR] Failed launching Big Picture: $_"
+            if (($nowGuide - $script:lastBigPicLaunch).TotalSeconds -ge 3) {
+                $runningAppId = 0
+                try {
+                    $steamReg = Get-ItemProperty "HKCU:\Software\Valve\Steam" -Name "RunningAppID" -ErrorAction SilentlyContinue
+                    if ($steamReg -and $steamReg.RunningAppID) { $runningAppId = [int]$steamReg.RunningAppID }
+                } catch {}
+                if ($runningAppId -le 0) {
+                    $bpState = [WupSyncHelper]::FocusOrCheckBigPicture($true)
+                    if ($bpState -eq 0) {
+                        $script:lastBigPicLaunch = $nowGuide
+                        try {
+                            Start-Process "explorer.exe" -ArgumentList "steam://open/bigpicture" -WindowStyle Hidden -ErrorAction SilentlyContinue
+                            Log-Watcher "[WUP-005] Guide/Home pressed -> launched Steam Big Picture (steam://open/bigpicture)"
+                        } catch {
+                            Log-Watcher "[WUP-005-ERR] Failed launching Big Picture: $_"
+                        }
+                    } elseif ($bpState -eq 1) {
+                        $script:lastBigPicLaunch = $nowGuide
+                        Log-Watcher "[WUP-005] Guide/Home pressed -> restored foreground focus to Steam Big Picture Mode"
                     }
                 }
             }
