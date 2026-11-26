@@ -51,7 +51,24 @@ try {
     "Registry power saving error: $_" | Out-File $log -Append -Encoding UTF8
 }
 
-# 4. Check Wi-Fi packet coalescing / throttling
+# 4. Tune Wi-Fi adapter for lowest latency / minimal packet batching & scan jitter
+$wifiProps = @(
+    @{ Name="Packet Coalescing"; Val="Disabled" },
+    @{ Name="RSCv4"; Val="Disabled" },
+    @{ Name="RSCv6"; Val="Disabled" },
+    @{ Name="MIMO Power Save Mode"; Val="No SMPS" },
+    @{ Name="Roaming Aggressiveness"; Val="1. Lowest" },
+    @{ Name="Throughput Booster"; Val="Enabled" }
+)
+foreach ($wp in $wifiProps) {
+    try {
+        Set-NetAdapterAdvancedProperty -Name "Wi-Fi" -DisplayName $wp.Name -DisplayValue $wp.Val -ErrorAction Stop
+        "Wi-Fi: Set '$($wp.Name)' to '$($wp.Val)' -> OK" | Out-File $log -Append -Encoding UTF8
+    } catch {
+        "Wi-Fi: Failed '$($wp.Name)': $_" | Out-File $log -Append -Encoding UTF8
+    }
+}
+
 try {
     netsh wlan set autoconfig enabled=yes interface="Wi-Fi" | Out-Null
     "Wi-Fi autoconfig enabled." | Out-File $log -Append -Encoding UTF8
