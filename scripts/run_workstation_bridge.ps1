@@ -25,6 +25,18 @@ Write-Host "==========================================================" -Foregro
 
 $curSession = (Get-Process -Id $PID).SessionId
 Write-Host "  [*] Active Execution Context: Windows Session $curSession (Interactive Desktop)" -ForegroundColor Cyan
+
+# Ensure Wi-Fi / Ethernet 2 low-latency NIC tuning is applied once if Wi-Fi MIMO SMPS is still enabled
+$nicTuneScript = "C:\ApolloProject\tune_nic_low_latency.ps1"
+if (Test-Path $nicTuneScript) {
+    try {
+        $smps = (Get-NetAdapterAdvancedProperty -Name "Wi-Fi" -DisplayName "MIMO Power Save Mode" -ErrorAction SilentlyContinue).DisplayValue
+        if ($smps -and $smps -ne "No SMPS") {
+            Write-Host "  [*] Applying Wi-Fi / NIC low-latency settings ($smps -> No SMPS)..." -ForegroundColor Cyan
+            & $nicTuneScript
+        }
+    } catch {}
+}
 $sudoDev = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*SudoMaker*" }
 if ($sudoDev) {
     Write-Host "  [*] SudoVDA Driver: $($sudoDev.FriendlyName) ($($sudoDev.Status)) at $($sudoDev.InstanceId)" -ForegroundColor Green

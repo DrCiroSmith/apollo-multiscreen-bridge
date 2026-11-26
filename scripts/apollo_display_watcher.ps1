@@ -414,6 +414,12 @@ public class WupSyncHelper {
     [DllImport("user32.dll")]
     public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
+    [DllImport("user32.dll")]
+    public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
 
@@ -473,11 +479,15 @@ public class WupSyncHelper {
                 if (bpHwnd != IntPtr.Zero) {
                     status = 1;
                     if (focusIfBehind) {
+                        AllowSetForegroundWindow(-1);
                         if (IsIconic(bpHwnd)) ShowWindow(bpHwnd, 9);
+                        else ShowWindow(bpHwnd, 5);
                         uint dummy = 0;
                         uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummy) : 0;
                         uint curTid = GetCurrentThreadId();
                         if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, true);
+                        SetWindowPos(bpHwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
+                        SetWindowPos(bpHwnd, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);
                         BringWindowToTop(bpHwnd);
                         SetForegroundWindow(bpHwnd);
                         if (fgTid != 0 && fgTid != curTid) AttachThreadInput(curTid, fgTid, false);
@@ -678,6 +688,7 @@ Log-Watcher "[WUP-005] Initial Bluetooth+HID state: Connected=$($script:lastWupC
 $config4LogInfo = @{ Name = "Apollo-Main Mirror"; Log = "C:\ApolloProject\Apollo\config4\sunshine.log"; LastPos = 0L }
 if (Test-Path $config4LogInfo.Log) { $config4LogInfo.LastPos = (Get-Item $config4LogInfo.Log).Length }
 $script:lastConfig4Heal = [DateTime]::MinValue
+$script:config4FocusAt = [DateTime]::MinValue
 
 # -- Watched log files & per-instance state -------------------------------------
 $watchedConfigs = @(
@@ -1489,7 +1500,7 @@ while ($true) {
         Log-Watcher "[GUIDE-LOOP-ERR] $_"
     }
 
-    # Config4 (Apollo-Main Mirror) Optimus GPU-mux failover auto-heal
+    # Config4 (Apollo-Main Mirror) Optimus GPU-mux failover auto-heal + Big Picture auto-focus on connect
     try {
         $c4Lines = Read-NewLogLines $config4LogInfo
         foreach ($c4l in $c4Lines) {
@@ -1500,6 +1511,22 @@ while ($true) {
                     Restart-SunshineInstance "config4\sunshine.conf" -webUiPort 48290
                     if (Test-Path $config4LogInfo.Log) { $config4LogInfo.LastPos = (Get-Item $config4LogInfo.Log).Length }
                     break
+                }
+            } elseif ($c4l -match "Session resuming for app \[Steam Big Picture\]|steam\.exe.*-bigpicture") {
+                $script:config4FocusAt = (Get-Date).AddMilliseconds(900)
+            }
+        }
+        if ($script:config4FocusAt -and $script:config4FocusAt -ne [DateTime]::MinValue -and (Get-Date) -ge $script:config4FocusAt) {
+            $script:config4FocusAt = [DateTime]::MinValue
+            $runningAppId = 0
+            try {
+                $steamReg = Get-ItemProperty "HKCU:\Software\Valve\Steam" -Name "RunningAppID" -ErrorAction SilentlyContinue
+                if ($steamReg -and $steamReg.RunningAppID) { $runningAppId = [int]$steamReg.RunningAppID }
+            } catch {}
+            if ($runningAppId -le 0) {
+                $bpSt = [WupSyncHelper]::FocusOrCheckBigPicture($true)
+                if ($bpSt -eq 1) {
+                    Log-Watcher "[Apollo-Main Mirror] Auto-focused Steam Big Picture Mode on connect"
                 }
             }
         }
