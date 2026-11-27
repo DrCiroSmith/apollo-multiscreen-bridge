@@ -435,14 +435,40 @@ public class WupSyncHelper {
     [DllImport("xinput1_4.dll")]
     public static extern uint XInputGetState(uint dwUserIndex, ref XINPUT_STATE pState);
 
+    // Undocumented ordinal 100: same as XInputGetState but includes the Guide/Home bit (0x0400).
+    [DllImport("xinput1_4.dll", EntryPoint = "#100")]
+    public static extern uint XInputGetStateEx(uint dwUserIndex, ref XINPUT_STATE pState);
+
     private static volatile bool _guideMonitorStarted = false;
     private static volatile bool _guideLatched = false;
+    private static volatile bool _activityLatched = false;
+
+    // Real user input (button, trigger, or stick beyond deadzone) on any XInput slot.
+    public static bool IsActiveInput() {
+        try {
+            for (uint i = 0; i < 4; i++) {
+                var st = new XINPUT_STATE();
+                if (XInputGetState(i, ref st) != 0) continue;
+                var g = st.Gamepad;
+                if (g.wButtons != 0) return true;
+                if (g.bLeftTrigger > 60 || g.bRightTrigger > 60) return true;
+                if (Math.Abs((int)g.sThumbLX) > 12000 || Math.Abs((int)g.sThumbLY) > 12000) return true;
+                if (Math.Abs((int)g.sThumbRX) > 12000 || Math.Abs((int)g.sThumbRY) > 12000) return true;
+            }
+        } catch {}
+        return false;
+    }
+
+    public static bool ConsumeActivityLatch() {
+        if (_activityLatched) { _activityLatched = false; return true; }
+        return false;
+    }
 
     public static bool IsGuidePressed() {
         try {
             for (uint i = 0; i < 4; i++) {
                 var st = new XINPUT_STATE();
-                if (XInputGetState(i, ref st) == 0 && (st.Gamepad.wButtons & 0x0400) != 0) {
+                if (XInputGetStateEx(i, ref st) == 0 && (st.Gamepad.wButtons & 0x0400) != 0) {
                     return true;
                 }
             }
@@ -455,12 +481,18 @@ public class WupSyncHelper {
         _guideMonitorStarted = true;
         Thread t = new Thread(() => {
             bool prev = false;
+            bool prevAct = false;
             while (true) {
                 bool cur = IsGuidePressed();
                 if (cur && !prev) {
                     _guideLatched = true;
                 }
                 prev = cur;
+                bool act = IsActiveInput();
+                if (act && !prevAct) {
+                    _activityLatched = true;
+                }
+                prevAct = act;
                 Thread.Sleep(40);
             }
         });
@@ -488,14 +520,21 @@ public class WupSyncHelper {
                 IntPtr hDesk = OpenDesktop("Default", 0, false, 0x01FF);
                 if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
                 IntPtr fg = GetForegroundWindow();
+                bool fgIsSteam = false;
                 if (fg != IntPtr.Zero) {
                     var fgSb = new StringBuilder(256);
                     GetWindowText(fg, fgSb, 256);
-                    if (fgSb.ToString().IndexOf("Big Picture", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        status = 2;
-                        if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
-                        return;
-                    }
+                    if (fgSb.ToString().IndexOf("Big Picture", StringComparison.OrdinalIgnoreCase) >= 0) fgIsSteam = true;
+                    // Any Steam-owned window (Big Picture, its Home/Guide menu, Quick Access, keyboard, overlay)
+                    // counts as "Steam has focus": never yank focus away from it.
+                    try {
+                        uint fgPid = 0;
+                        GetWindowThreadProcessId(fg, out fgPid);
+                        if (fgPid != 0) {
+                            string pn = Process.GetProcessById((int)fgPid).ProcessName;
+                            if (pn.Equals("steamwebhelper", StringComparison.OrdinalIgnoreCase) || pn.Equals("steam", StringComparison.OrdinalIgnoreCase) || pn.Equals("gameoverlayui", StringComparison.OrdinalIgnoreCase)) fgIsSteam = true;
+                        }
+                    } catch {}
                 }
                 IntPtr bpHwnd = IntPtr.Zero;
                 EnumWindows((hWnd, lParam) => {
@@ -508,7 +547,9 @@ public class WupSyncHelper {
                     }
                     return true;
                 }, IntPtr.Zero);
-                if (bpHwnd != IntPtr.Zero) {
+                if (bpHwnd != IntPtr.Zero && fgIsSteam) {
+                    status = 2;
+                } else if (bpHwnd != IntPtr.Zero) {
                     status = 1;
                     if (focusIfBehind) {
                         AllowSetForegroundWindow(-1);
@@ -684,6 +725,10 @@ public class WupSyncHelper {
                 if (rd > 0 && (buf[0] == 0x3D || buf[0] == 0x34 || buf[0] == 0x35)) {
                     return 0;
                 }
+                // Only a genuine buttons-only stream (0x30) means nobody set a data mode. Status (0x20),
+                // memory-read (0x21) and ack (0x22) replies belong to WiinUPro's own connect handshake:
+                // overwriting the report mode then leaves WiinUPro with a frozen virtual pad.
+                if (rd == 0 || buf[0] != 0x30) return 2;
             }
             byte[] rpt = new byte[22];
             rpt[0] = 0x12; rpt[1] = 0x04; rpt[2] = 0x3D;
@@ -734,6 +779,33 @@ public class WupSyncHelper {
             if (h != null && !h.IsInvalid) { try { h.Close(); } catch {} }
         }
         return unplugged;
+    }
+
+    // Reads one raw Pro Controller report. Returns [ok, buttonsPressedMask, lx, ly, rx, ry]; ok=0 on failure.
+    public static int[] ReadRawProSample(string hidInstanceId) {
+        int[] res = new int[6];
+        if (string.IsNullOrEmpty(hidInstanceId)) return res;
+        string devPath = "\\\\?\\" + hidInstanceId.ToLower().Replace("\\", "#") + "#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        SafeFileHandle h = null;
+        try {
+            h = CreateFile(devPath, 0x80000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+            if (h.IsInvalid) return res;
+            byte[] buf = new byte[22];
+            uint rd = 0;
+            var task = Task.Run(() => ReadFile(h, buf, 22, out rd, IntPtr.Zero));
+            if (!task.Wait(150)) { try { CancelIoEx(h, IntPtr.Zero); } catch {} return res; }
+            int off = buf[0] == 0x3D ? 1 : ((buf[0] == 0x34 || buf[0] == 0x32) ? 3 : (buf[0] == 0x35 ? 6 : -1));
+            if (rd < 12 || off < 0) return res;
+            res[0] = 1;
+            res[2] = buf[off] | (buf[off + 1] << 8);
+            res[3] = buf[off + 4] | (buf[off + 5] << 8);
+            res[4] = buf[off + 2] | (buf[off + 3] << 8);
+            res[5] = buf[off + 6] | (buf[off + 7] << 8);
+            res[1] = ((buf[off + 8] | (buf[off + 9] << 8)) ^ 0xFFFF) & 0xFFFF;
+        } catch {} finally {
+            if (h != null && !h.IsInvalid) { try { h.Close(); } catch {} }
+        }
+        return res;
     }
 
     // Returns [connectedMask, slot0Pkt, otherPktSum]
@@ -871,6 +943,25 @@ function Resync-WiinUPro {
         } catch {}
     }
 
+    # HidHide: keep every Wii U Pro HID instance hidden from all apps except WiinUPro, so Steam Big Picture
+    # (steamwebhelper/SDL) cannot take the controller over when it gains focus. Idempotent; instance IDs can
+    # change on reconnect (&2 -> &4), so re-apply on every resync.
+    try {
+        $hhCli = 'C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe'
+        if (Test-Path $hhCli) {
+            $hhDevs = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^HID\\.*057E.*0330' })
+            $hhList = (& $hhCli --dev-list 2>$null) -join "`n"
+            foreach ($hd in $hhDevs) {
+                if ($hhList -notmatch [regex]::Escape($hd.InstanceId)) {
+                    & $hhCli --dev-hide $hd.InstanceId 2>$null | Out-Null
+                    Log-Watcher "  [WUP-005] HidHide: hid new controller instance $($hd.InstanceId)"
+                }
+            }
+            & $hhCli --app-reg "C:\Program Files\WiinUPro\WiinUPro.exe" 2>$null | Out-Null
+            & $hhCli --cloak-on 2>$null | Out-Null
+        }
+    } catch { Log-Watcher "  [WUP-005-ERR] HidHide apply failed: $_" }
+
     $unplugged = [WupSyncHelper]::UnplugStaleScpSlots()
     if ($unplugged -gt 0) { Log-Watcher "  [WUP-005] Cleared ScpVBus virtual slots ($unplugged)" }
 
@@ -881,7 +972,7 @@ function Resync-WiinUPro {
         $unelPid = [WupSyncHelper]::LaunchProcessUnelevated($wiinExe, "C:\Program Files\WiinUPro", 7)
         if ($unelPid -gt 0) {
             $script:wupLastLaunch = Get-Date
-            $script:wupForce3dAt = $script:wupLastLaunch.AddMilliseconds(2200)
+            $script:wupForce3dAt = $script:wupLastLaunch.AddMilliseconds(4500)
             Log-Watcher "  [WUP-005] Relaunched WiinUPro UNELEVATED PID=$unelPid"
         } else {
             $si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly
@@ -891,7 +982,7 @@ function Resync-WiinUPro {
                 ProcessStartupInformation = $si
             }
             $script:wupLastLaunch = Get-Date
-            $script:wupForce3dAt = $script:wupLastLaunch.AddMilliseconds(2200)
+            $script:wupForce3dAt = $script:wupLastLaunch.AddMilliseconds(4500)
             Log-Watcher "  [WUP-005] Relaunched WiinUPro fallback PID=$($r.ProcessId) ReturnValue=$($r.ReturnValue)"
         }
     } catch {
@@ -908,6 +999,12 @@ $script:wupHidCheckTick = 0
 $script:wupTickCount = 0
 $script:lastGuidePressed = $false
 $script:lastBigPicLaunch = [DateTime]::MinValue
+$script:lastActivityFocus = [DateTime]::MinValue
+$script:wupPendingResyncAt = [DateTime]::MinValue
+$script:wupPendingReason = ""
+$script:wupRawPrev = $null
+$script:wupPktPrev = -1
+$script:wupFreezeStrikes = 0
 [WupSyncHelper]::StartGuideMonitor()
 Log-Watcher "[WUP-005] Initial Bluetooth+HID state: Connected=$($script:lastWupConnected) HidId=$($script:lastWupHidId)"
 
@@ -1724,6 +1821,26 @@ while ($true) {
                 }
             }
         }
+        # Any controller input -> pull an open-but-background Big Picture to the front (no game running).
+        # Steam only routes controller input to Big Picture while it is the foreground window;
+        # otherwise it applies the Desktop layout (controller_base/empty.vdf) and every input is dropped.
+        if ([WupSyncHelper]::ConsumeActivityLatch()) {
+            $nowAct = Get-Date
+            if (($nowAct - $script:lastActivityFocus).TotalMilliseconds -ge 1500) {
+                $runningAppIdA = 0
+                try {
+                    $steamRegA = Get-ItemProperty "HKCU:\Software\Valve\Steam" -Name "RunningAppID" -ErrorAction SilentlyContinue
+                    if ($steamRegA -and $steamRegA.RunningAppID) { $runningAppIdA = [int]$steamRegA.RunningAppID }
+                } catch {}
+                if ($runningAppIdA -le 0) {
+                    $actState = [WupSyncHelper]::FocusOrCheckBigPicture($true)
+                    if ($actState -eq 1) {
+                        $script:lastActivityFocus = $nowAct
+                        Log-Watcher "[WUP-005] Controller input while Big Picture was in background -> focused Steam Big Picture Mode"
+                    }
+                }
+            }
+        }
     } catch {
         Log-Watcher "[GUIDE-LOOP-ERR] $_"
     }
@@ -1799,7 +1916,11 @@ while ($true) {
                 $script:lastWupConnected = $true
                 $script:lastWupHidId = $wupHidNow
                 $script:wupMissingSince = [DateTime]::MinValue
-                Resync-WiinUPro -Reason "Bluetooth+HID False -> True ($wupHidNow)"
+                # Debounce: relaunching WiinUPro while the Bluetooth HID link is still handshaking/flapping
+                # leaves it with a frozen virtual pad. Wait until the link has been stable for 3s.
+                $script:wupPendingResyncAt = (Get-Date).AddSeconds(3)
+                $script:wupPendingReason = "Bluetooth+HID False -> True, stable 3s ($wupHidNow)"
+                Log-Watcher "[WUP-005] Controller connected -> waiting 3s for a stable link before resync"
             } elseif ($wupNow -and ($wupHidNow -ne $script:lastWupHidId)) {
                 $oldHid = $script:lastWupHidId
                 $script:lastWupHidId = $wupHidNow
@@ -1809,7 +1930,16 @@ while ($true) {
                 $script:lastWupConnected = $false
                 $script:lastWupHidId = ""
                 $script:wupForce3dAt = [DateTime]::MinValue
+                if ($script:wupPendingResyncAt -ne [DateTime]::MinValue) { Log-Watcher "[WUP-005] Link dropped during stabilization -> pending resync cancelled" }
+                $script:wupPendingResyncAt = [DateTime]::MinValue
+                $script:wupRawPrev = $null; $script:wupPktPrev = -1; $script:wupFreezeStrikes = 0
                 Log-Watcher "[WUP-005] Bluetooth controller turned OFF / disconnected (True -> False)"
+            } elseif ($wupNow -and $script:wupPendingResyncAt -ne [DateTime]::MinValue) {
+                if ((Get-Date) -ge $script:wupPendingResyncAt) {
+                    $script:wupPendingResyncAt = [DateTime]::MinValue
+                    $script:wupRawPrev = $null; $script:wupPktPrev = -1; $script:wupFreezeStrikes = 0
+                    Resync-WiinUPro -Reason $script:wupPendingReason
+                }
             } elseif ($wupNow -and $wupProcs.Count -eq 0) {
                 # User may have quit WiinUPro to manually restart it: clear any zombie ScpVBus slots immediately,
                 # and wait 2.0s before auto-relaunching so manual restart works cleanly too.
@@ -1826,8 +1956,10 @@ while ($true) {
                     $nowWup = Get-Date
                     if ($script:wupForce3dAt -ne [DateTime]::MinValue -and $nowWup -ge $script:wupForce3dAt) {
                         $script:wupForce3dAt = [DateTime]::MinValue
-                        $fm = [WupSyncHelper]::CheckAndFixWupHidMode($wupHidNow, $true)
-                        Log-Watcher "[WUP-005] Post-connect 0x3D enforce result=$fm"
+                        $fm = [WupSyncHelper]::CheckAndFixWupHidMode($wupHidNow, $false)
+                        if ($fm -eq 1) {
+                            Log-Watcher "[WUP-005] Post-connect 0x30 -> 0x3D switched via HidD_SetOutputReport"
+                        }
                     }
                     $script:wupHidCheckTick++
                     if ($script:wupHidCheckTick -ge 5) {
@@ -1837,13 +1969,37 @@ while ($true) {
                         if ($hm -eq 1) {
                             Log-Watcher "[WUP-005] Detected HID non-0x3D report (0x30) -> switched RVL-CNT-01-UC to 0x3D via HidD_SetOutputReport"
                         }
-                        # Check 2: Catch zombie ScpVBus slot (e.g. slot 0 orphaned & real controller pushed to slot 1+)
-                        if ($nowWup -ge $script:wupLastLaunch.AddSeconds(4)) {
+                        # Check 2: Catch zombie ScpVBus slot OR wedged WiinUPro failing to plug in XInput after >8s
+                        if ($nowWup -ge $script:wupLastLaunch.AddSeconds(6)) {
                             $xh = [WupSyncHelper]::GetXInputSlotHealth()
                             $mask = $xh[0]
-                            if (($mask -gt 1 -and (($mask -band 1) -eq 0 -or ($mask -band 14) -ne 0)) -and ($nowWup -ge $script:wupLastLaunch.AddSeconds(6))) {
+                            if ($mask -gt 1 -and (($mask -band 1) -eq 0 -or ($mask -band 14) -ne 0)) {
                                 Log-Watcher "[WUP-005] Detected stale/duplicate ScpVBus slot (mask=$mask, slot0Pkt=$($xh[1]), otherPkt=$($xh[2])) -> healing to Slot 0..."
                                 Resync-WiinUPro -Reason "Stale/duplicate ScpVBus slot cleanup"
+                            } elseif ($mask -eq 0 -and $hm -eq 0 -and ($nowWup -ge $script:wupLastLaunch.AddSeconds(9))) {
+                                Log-Watcher "[WUP-005] Controller sending 0x3D but WiinUPro failed to bind XInput[0] after 9s -> auto-resyncing..."
+                                Resync-WiinUPro -Reason "WiinUPro missed XInput attach"
+                            } elseif (($mask -band 1) -ne 0) {
+                                # Check 3: frozen virtual pad. Real raw input changed but XInput slot 0 did not.
+                                $raw = [WupSyncHelper]::ReadRawProSample($wupHidNow)
+                                $pktNow = [long]$xh[1]
+                                if ($raw[0] -eq 1 -and $script:wupRawPrev -ne $null -and $script:wupPktPrev -ge 0) {
+                                    $rp = $script:wupRawPrev
+                                    $bigMove = $false
+                                    for ($ai = 2; $ai -le 5; $ai++) { if ([math]::Abs($raw[$ai] - $rp[$ai]) -gt 0x300) { $bigMove = $true } }
+                                    $realInputChanged = ($raw[1] -ne $rp[1]) -or $bigMove
+                                    if ($realInputChanged -and $pktNow -eq $script:wupPktPrev) {
+                                        $script:wupFreezeStrikes++
+                                        Log-Watcher ("[WUP-005] Raw input changed (btn 0x{0:X4}->0x{1:X4}) but XInput packet stuck at {2} (strike {3}/2)" -f $rp[1], $raw[1], $pktNow, $script:wupFreezeStrikes)
+                                        if ($script:wupFreezeStrikes -ge 2) {
+                                            $script:wupFreezeStrikes = 0; $script:wupRawPrev = $null; $script:wupPktPrev = -1
+                                            Resync-WiinUPro -Reason "Frozen virtual pad (raw input not reaching XInput)"
+                                        }
+                                    } elseif ($pktNow -ne $script:wupPktPrev) {
+                                        $script:wupFreezeStrikes = 0
+                                    }
+                                }
+                                if ($raw[0] -eq 1) { $script:wupRawPrev = $raw; $script:wupPktPrev = $pktNow }
                             }
                         }
                     }

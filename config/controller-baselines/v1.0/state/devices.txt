@@ -1,0 +1,11 @@
+
+Status Class        FriendlyName                    InstanceId                                                                                             
+------ -----        ------------                    ----------                                                                                             
+OK     HIDClass     HID-compliant game controller   HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002057E_PID&0330\8&3ABB441D&4&0000                     
+OK     HIDClass     USB Input Device                USB\VID_045E&PID_028E&IG_00\2&9C6DEB5&1&00                                                             
+OK     HIDClass     Bluetooth HID Device            BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002057E_PID&0330\7&ABC256E&0&9CE63509B6DA_C00000000
+OK     XnaComposite Xbox 360 Controller for Windows USB\VID_045E&PID_028E\0000001                                                                          
+OK     HIDClass     HID-compliant game controller   HID\VID_045E&PID_028E&IG_00\3&B0CCF9&0&0000                                                            
+
+
+

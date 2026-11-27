@@ -1,0 +1,18 @@
+{
+    "deviceId":  "\\\\?\\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid\u00260002057e_pid\u00260330#8\u00263abb441d\u00267\u00260000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+    "defaultProfile":  "C:\\Users\\roisa\\OneDrive\\Documents\\ProController_profile.wup",
+    "nickname":  "WiiuPro",
+    "icon":  "ProController_black_24.png",
+    "autoConnect":  true,
+    "calibrationFiles":  {
+
+                         },
+    "extensionProfiles":  [
+                              "",
+                              null,
+                              null,
+                              null,
+                              null,
+                              null
+                          ]
+}

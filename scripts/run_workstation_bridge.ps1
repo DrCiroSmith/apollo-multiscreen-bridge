@@ -31,7 +31,8 @@ $nicTuneScript = "C:\ApolloProject\tune_nic_low_latency.ps1"
 if (Test-Path $nicTuneScript) {
     try {
         $smps = (Get-NetAdapterAdvancedProperty -Name "Wi-Fi" -DisplayName "MIMO Power Save Mode" -ErrorAction SilentlyContinue).DisplayValue
-        if ($smps -and $smps -ne "No SMPS") {
+        $tboost = (Get-NetAdapterAdvancedProperty -Name "Wi-Fi" -DisplayName "Throughput Booster" -ErrorAction SilentlyContinue).DisplayValue
+        if (($smps -and $smps -ne "No SMPS") -or ($tboost -eq "Enabled")) {
             Write-Host "  [*] Applying Wi-Fi / NIC low-latency settings ($smps -> No SMPS)..." -ForegroundColor Cyan
             & $nicTuneScript
         }

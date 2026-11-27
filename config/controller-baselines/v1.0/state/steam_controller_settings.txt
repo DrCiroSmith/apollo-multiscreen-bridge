@@ -1,0 +1,3 @@
+"SteamController_SwitchSupport"		"0"
+"SteamController_XBoxSupport"		"1"
+"SteamController_GenericGamepadSupport"		"0"

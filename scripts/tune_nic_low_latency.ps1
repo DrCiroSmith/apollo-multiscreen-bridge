@@ -58,7 +58,7 @@ $wifiProps = @(
     @{ Name="RSCv6"; Val="Disabled" },
     @{ Name="MIMO Power Save Mode"; Val="No SMPS" },
     @{ Name="Roaming Aggressiveness"; Val="1. Lowest" },
-    @{ Name="Throughput Booster"; Val="Enabled" }
+    @{ Name="Throughput Booster"; Val="Disabled" }  # Enabled starves Bluetooth on Intel Wi-Fi/BT combo cards (Wii U Pro controller input stalls)
 )
 foreach ($wp in $wifiProps) {
     try {

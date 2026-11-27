@@ -1,0 +1,7 @@
+== HidHideCLI --cloak-state ==
+--cloak-on
+== HidHideCLI --dev-list ==
+--dev-hide "HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002057E_PID&0330\8&3ABB441D&4&0000"
+== HidHideCLI --app-list ==
+--app-reg "C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe"
+--app-reg "C:\Program Files\WiinUPro\WiinUPro.exe"

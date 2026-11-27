@@ -1,0 +1,8 @@
+
+Name        Status StartType
+----        ------ ---------
+Ds3Service Stopped    Manual
+HidHide    Running    Manual
+
+
+

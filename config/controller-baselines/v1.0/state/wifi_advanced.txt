@@ -1,0 +1,29 @@
+
+DisplayName                         DisplayValue            
+-----------                         ------------            
+Sleep on WoWLAN Disconnect          Disabled                
+Packet Coalescing                   Disabled                
+ARP offload for WoWLAN              Enabled                 
+NS offload for WoWLAN               Enabled                 
+GTK rekeying for WoWLAN             Enabled                 
+RSCv4                               Disabled                
+RSCv6                               Disabled                
+Wake on Magic Packet                Enabled                 
+Wake on Pattern Match               Enabled                 
+Channel Width for 2.4GHz            Auto                    
+Channel Width for 5GHz              Auto                    
+Channel Width for 6GHz              Auto                    
+Mixed Mode Protection               RTS/CTS Enabled         
+Channel-Load usage for AP Selection Enabled                 
+Fat Channel Intolerant              Disabled                
+Transmit Power                      5. Highest              
+802.11n/ac/ax/be Wireless Mode      5. 802.11be             
+Ultra High Band (6GHz)              Enabled                 
+MIMO Power Save Mode                No SMPS                 
+Roaming Aggressiveness              1. Lowest               
+Preferred Band                      1. No Preference        
+Throughput Booster                  Disabled                
+802.11a/b/g Wireless Mode           6. Dual Band 802.11a/b/g
+
+
+
