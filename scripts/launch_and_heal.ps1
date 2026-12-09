@@ -1,7 +1,7 @@
 # Apollo Multi-Screen Bridge - Self-Healing Process Supervisor & Link-Aware Watchdog
 [CmdletBinding()]
 param(
-    [string]$ProfilesPath = "$PSScriptRoot\..\config\profiles.json",
+    [string]$ProfilesPath = "",
     [switch]$KillOnly = $false,
     [switch]$Heal = $false,
     [switch]$Watchdog = $false,
@@ -10,8 +10,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if (-not $ProfilesPath) {
+    $ProfilesPath = Join-Path $PSScriptRoot "..\config\profiles.json"
+}
 if (-not (Test-Path $ProfilesPath)) {
-    $ProfilesPath = "$PSScriptRoot\..\config\profiles.sample.json"
+    $ProfilesPath = Join-Path $PSScriptRoot "..\config\profiles.sample.json"
 }
 if (-not (Test-Path $ProfilesPath)) {
     Write-Error "Cannot locate profiles.json or profiles.sample.json."
@@ -23,49 +26,97 @@ $sunshineDir = $rawJson.general.sunshine_dir
 $sunshineBin = Join-Path $sunshineDir $rawJson.general.sunshine_bin
 $staggerDelay = if ($rawJson.general.stagger_delay_ms) { $rawJson.general.stagger_delay_ms } else { 1500 }
 
-# Function: Synchronize Wired Priority (no Roam Gating blocks; Apollo-Xiaomi open on both Wired & Wi-Fi)
+# Function: Synchronize Wired Priority, Static Direct-Cable Subnets (No Gateway/DNS), and Firewall Gating across ALL wired profiles
 function Sync-WiredPriorityAndGating {
     param(
         [object]$Config,
         [switch]$Silent = $false
     )
 
-    $xiaomiProfile = $Config.profiles | Where-Object { $_.id -eq "xiaomi" -or $_.network.interface_alias -eq "Ethernet 2" } | Select-Object -First 1
-    if (-not $xiaomiProfile) { return }
+    $wiredProfiles = @($Config.profiles | Where-Object { $_.network.enforce_wired_only -eq $true })
+    if ($wiredProfiles.Count -eq 0) { return }
 
-    $wiredAlias = $xiaomiProfile.network.interface_alias
-    $wiredNic = Get-NetAdapter -InterfaceAlias $wiredAlias -ErrorAction SilentlyContinue
+    $anyWiredUp = $false
 
-    $wiredIp = Get-NetIPAddress -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "169.254.*" -and $_.IPAddress -ne "0.0.0.0" } | Select-Object -First 1
-    $isWiredValid = ($wiredNic -and $wiredNic.Status -eq "Up" -and $wiredIp)
-    if ($isWiredValid) {
-        $targetMetric = if ($xiaomiProfile.network.priority_metric) { $xiaomiProfile.network.priority_metric } else { 2 }
-        $currentWired = Get-NetIPInterface -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        if ($currentWired -and $currentWired.InterfaceMetric -ne $targetMetric) {
-            Set-NetIPInterface -InterfaceAlias $wiredAlias -InterfaceMetric $targetMetric -ErrorAction SilentlyContinue
-            if (-not $Silent) { Write-Host "  [+] Direct link detected: Set '$wiredAlias' metric -> $targetMetric (Priority Enforced)" -ForegroundColor Green }
+    foreach ($prof in $wiredProfiles) {
+        $wiredAlias = $prof.network.interface_alias
+        if (-not $wiredAlias) { continue }
+
+        $wiredNic = Get-NetAdapter -InterfaceAlias $wiredAlias -ErrorAction SilentlyContinue
+        $targetIp = $prof.network.host_ip
+        $prefixLen = 24
+        if ($prof.network.subnet -and $prof.network.subnet -match '/(\d+)$') {
+            $prefixLen = [int]$matches[1]
         }
 
-        $currentWifi = Get-NetIPInterface -InterfaceAlias "Wi-Fi" -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        if ($currentWifi -and $currentWifi.InterfaceMetric -ne 50) {
-            Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric 50 -ErrorAction SilentlyContinue
-            if (-not $Silent) { Write-Host "  [+] Deprioritized 'Wi-Fi' interface metric -> 50 (Routing Precedence Enforced)" -ForegroundColor Green }
-        }
+        if ($wiredNic -and $wiredNic.Status -eq "Up" -and $targetIp) {
+            $anyWiredUp = $true
 
-        $ipObj = Get-NetIPAddress -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike "169.254.*" } | Select-Object -First 1
-        if ($ipObj) {
-            $prefix = "$($ipObj.IPAddress.Substring(0, $ipObj.IPAddress.LastIndexOf('.'))).0/$($ipObj.PrefixLength)"
+            # 1. Enforce exact static IPv4 with NO Default Gateway and NO DNS
+            $existingIps = @(Get-NetIPAddress -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+            $hasTargetIp = ($existingIps | Where-Object { $_.IPAddress -eq $targetIp -and $_.PrefixLength -eq $prefixLen }).Count -gt 0
+            $hasExtraIps = ($existingIps | Where-Object { $_.IPAddress -ne $targetIp }).Count -gt 0
+
+            if (-not $hasTargetIp -or $hasExtraIps) {
+                $existingIps | ForEach-Object {
+                    Remove-NetIPAddress -InterfaceAlias $wiredAlias -IPAddress $_.IPAddress -Confirm:$false -ErrorAction SilentlyContinue
+                }
+                Get-NetRoute -InterfaceAlias $wiredAlias -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+                New-NetIPAddress -InterfaceAlias $wiredAlias -IPAddress $targetIp -PrefixLength $prefixLen -ErrorAction SilentlyContinue | Out-Null
+                Set-DnsClientServerAddress -InterfaceAlias $wiredAlias -ResetServerAddresses -ErrorAction SilentlyContinue
+                if (-not $Silent) { Write-Host "  [+] Static direct-cable IP enforced: '$wiredAlias' -> $targetIp/$prefixLen (No Gateway, No DNS)" -ForegroundColor Green }
+            } else {
+                Get-NetRoute -InterfaceAlias $wiredAlias -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+                Set-DnsClientServerAddress -InterfaceAlias $wiredAlias -ResetServerAddresses -ErrorAction SilentlyContinue
+            }
+
+            # 2. Enforce interface & route metric
+            $targetMetric = if ($prof.network.priority_metric) { $prof.network.priority_metric } else { 5 }
+            $currentWired = Get-NetIPInterface -InterfaceAlias $wiredAlias -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            if ($currentWired -and $currentWired.InterfaceMetric -ne $targetMetric) {
+                Set-NetIPInterface -InterfaceAlias $wiredAlias -InterfaceMetric $targetMetric -ErrorAction SilentlyContinue
+                if (-not $Silent) { Write-Host "  [+] Direct link detected: Set '$wiredAlias' metric -> $targetMetric" -ForegroundColor Green }
+            }
+
+            $prefix = "$($targetIp.Substring(0, $targetIp.LastIndexOf('.'))).0/$prefixLen"
             $routeObj = Get-NetRoute -DestinationPrefix $prefix -InterfaceAlias $wiredAlias -ErrorAction SilentlyContinue
             if ($routeObj -and $routeObj.RouteMetric -ne 1) {
                 Set-NetRoute -DestinationPrefix $prefix -InterfaceAlias $wiredAlias -RouteMetric 1 -ErrorAction SilentlyContinue
                 if (-not $Silent) { Write-Host "  [+] Route metric for $prefix set to 1 on '$wiredAlias'" -ForegroundColor Green }
             }
         }
+
+        # 3. Enforce Wired-Only Firewall Block on Wi-Fi & Tailscale (Inbound & Outbound)
+        $pBase = $prof.port_base
+        $tcpPorts = @("$($pBase - 5)", "$pBase", "$($pBase + 1)", "$($pBase + 21)")
+        $udpPorts = @("$($pBase + 9)-$($pBase + 13)", "$($pBase + 21)")
+        $ruleNameBlock = "Block $($prof.name) WiredOnly"
+        $blockIfs = if ($prof.network.block_on_interfaces -and $prof.network.block_on_interfaces.Count -gt 0) { $prof.network.block_on_interfaces } else { @("Wi-Fi", "Tailscale") }
+
+        foreach ($bIf in $blockIfs) {
+            foreach ($dir in @("Inbound", "Outbound")) {
+                $rTcp = "$ruleNameBlock $dir TCP on $bIf"
+                if (-not (Get-NetFirewallRule -DisplayName $rTcp -ErrorAction SilentlyContinue)) {
+                    New-NetFirewallRule -DisplayName $rTcp -Direction $dir -Action Block -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $bIf -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                }
+                $rUdp = "$ruleNameBlock $dir UDP on $bIf"
+                if (-not (Get-NetFirewallRule -DisplayName $rUdp -ErrorAction SilentlyContinue)) {
+                    New-NetFirewallRule -DisplayName $rUdp -Direction $dir -Action Block -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $bIf -Profile Any -ErrorAction SilentlyContinue | Out-Null
+                }
+            }
+        }
+    }
+
+    $currentWifi = Get-NetIPInterface -InterfaceAlias "Wi-Fi" -AddressFamily IPv4 -ErrorAction SilentlyContinue
+    if ($anyWiredUp) {
+        if ($currentWifi -and $currentWifi.InterfaceMetric -ne 50) {
+            Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric 50 -ErrorAction SilentlyContinue
+            if (-not $Silent) { Write-Host "  [+] Deprioritized 'Wi-Fi' interface metric -> 50 (Routing Precedence Enforced)" -ForegroundColor Green }
+        }
     } else {
-        $currentWifi = Get-NetIPInterface -InterfaceAlias "Wi-Fi" -AddressFamily IPv4 -ErrorAction SilentlyContinue
         if ($currentWifi -and $currentWifi.InterfaceMetric -ne 30) {
             Set-NetIPInterface -InterfaceAlias "Wi-Fi" -InterfaceMetric 30 -ErrorAction SilentlyContinue
-            if (-not $Silent) { Write-Host "  [=] Direct link unplugged: Restored 'Wi-Fi' interface metric -> 30" -ForegroundColor Cyan }
+            if (-not $Silent) { Write-Host "  [=] Direct links unplugged: Restored 'Wi-Fi' interface metric -> 30" -ForegroundColor Cyan }
         }
     }
 
@@ -76,18 +127,23 @@ function Sync-WiredPriorityAndGating {
 # Watchdog Mode (Background Link State Polling)
 if ($Watchdog) {
     Write-Host "[WATCHDOG] Starting background link-sensing loop for Apollo Multi-Screen Bridge..." -ForegroundColor Cyan
-    $lastState = $null
-    $xiaomiProfile = $rawJson.profiles | Where-Object { $_.id -eq "xiaomi" -or $_.network.interface_alias -eq "Ethernet 2" } | Select-Object -First 1
-    $wiredAlias = if ($xiaomiProfile) { $xiaomiProfile.network.interface_alias } else { "Ethernet 2" }
+    $lastStateMap = @{}
+    $wiredProfiles = @($rawJson.profiles | Where-Object { $_.network.enforce_wired_only -eq $true })
 
     while ($true) {
-        $nic = Get-NetAdapter -InterfaceAlias $wiredAlias -ErrorAction SilentlyContinue
-        $currentState = if ($nic) { $nic.Status } else { "Down" }
-
-        if ($currentState -ne $lastState) {
-            Write-Host "[WATCHDOG] Adapter '$wiredAlias' link state changed: $currentState" -ForegroundColor Yellow
+        $changed = $false
+        foreach ($wp in $wiredProfiles) {
+            $alias = $wp.network.interface_alias
+            $nic = Get-NetAdapter -InterfaceAlias $alias -ErrorAction SilentlyContinue
+            $currentState = if ($nic) { $nic.Status } else { "Down" }
+            if ($lastStateMap[$alias] -ne $currentState) {
+                Write-Host "[WATCHDOG] Adapter '$alias' link state changed: $currentState" -ForegroundColor Yellow
+                $lastStateMap[$alias] = $currentState
+                $changed = $true
+            }
+        }
+        if ($changed) {
             Sync-WiredPriorityAndGating -Config $rawJson
-            $lastState = $currentState
         }
         Start-Sleep -Seconds 3
     }
@@ -105,14 +161,40 @@ if (-not $NoGui) {
 if (-not $NoGui) { Write-Host "`n>>> [1/4] Enforcing Link-Aware Adapter Sensing & Routing..." -ForegroundColor Yellow }
 Sync-WiredPriorityAndGating -Config $rawJson -Silent:$NoGui
 
-# Step 2: Gracefully Terminate Existing Instances & Flush Sockets
+# Step 2: Gracefully Terminate Existing Instances, Collapse Orphaned Virtual Displays & Flush Sockets
 if (-not $NoGui) { Write-Host "`n>>> [2/4] Terminating Running Sunshine/Apollo Instances..." -ForegroundColor Yellow }
 $killedCount = 0
-Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | ForEach-Object {
-    try {
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-        $killedCount++
-    } catch {}
+$existingProcs = @(Get-Process -Name "sunshine" -ErrorAction SilentlyContinue)
+if ($existingProcs.Count -gt 0) {
+    # Attempt graceful shutdown via WebUI /api/quit (when APOLLO_WEBUI_USER/PASS are set) and CloseMainWindow so Apollo unplugs SudoVDA heads cleanly
+    if ($env:APOLLO_WEBUI_USER -and $env:APOLLO_WEBUI_PASS) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+        $authHeader = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($env:APOLLO_WEBUI_USER):$($env:APOLLO_WEBUI_PASS)"))
+        foreach ($prof in $rawJson.profiles) {
+            try {
+                $req = [System.Net.HttpWebRequest]::Create("https://127.0.0.1:$($prof.webui_port)/api/quit")
+                $req.Method = "POST"
+                $req.Headers["Authorization"] = $authHeader
+                $req.Timeout = 1000
+                $req.ContentLength = 0
+                $null = $req.GetResponse()
+            } catch {}
+        }
+    }
+    $existingProcs | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
+
+    for ($w = 0; $w -lt 6; $w++) {
+        if (-not (Get-Process -Name "sunshine" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+
+    Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+    $killedCount = $existingProcs.Count
 }
 if ($killedCount -gt 0 -and (-not $NoGui)) {
     Write-Host "  [+] Terminated $killedCount existing sunshine process(es)." -ForegroundColor Green
@@ -120,6 +202,42 @@ if ($killedCount -gt 0 -and (-not $NoGui)) {
 } elseif (-not $NoGui) {
     Write-Host "  [=] No active sunshine processes found." -ForegroundColor Gray
 }
+
+# Collapse any orphaned SudoVDA virtual displays so restart begins strictly on internal Display 1
+try {
+    $ccdCode = @"
+using System;
+using System.Threading;
+using System.Runtime.InteropServices;
+public class LaunchTopologyReset {
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetThreadDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll", SetLastError = true)] public static extern int SetDisplayConfig(uint numPathArrayElements, IntPtr pathArray, uint numModeInfoArrayElements, IntPtr modeInfoArray, uint flags);
+    public static int SwitchToInternal() {
+        int result = -1;
+        Thread t = new Thread(() => {
+            IntPtr hDefault = OpenDesktop("Default", 0, false, 0x01FF);
+            if (hDefault != IntPtr.Zero) SetThreadDesktop(hDefault);
+            result = SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, 0x00000001 | 0x00000080);
+            if (hDefault != IntPtr.Zero) CloseDesktop(hDefault);
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        return result;
+    }
+}
+"@
+    if (-not ([System.Management.Automation.PSTypeName]'LaunchTopologyReset').Type) {
+        Add-Type -TypeDefinition $ccdCode -ErrorAction SilentlyContinue
+    }
+    $ccdRes = [LaunchTopologyReset]::SwitchToInternal()
+    if (-not $NoGui -and $ccdRes -eq 0) {
+        Write-Host "  [+] Collapsed orphaned virtual displays to internal Display 1 (CCD Code: 0)" -ForegroundColor Green
+        Start-Sleep -Milliseconds 500
+    }
+} catch {}
 
 # Socket cooldown & port verification
 $allPorts = @()

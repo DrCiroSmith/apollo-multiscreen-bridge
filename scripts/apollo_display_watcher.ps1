@@ -867,7 +867,8 @@ if (-not ([System.Management.Automation.PSTypeName]'WupSyncHelper').Type) {
 function Ensure-WupPrefsSeeded {
     try {
         $wiinDir = Join-Path $env:APPDATA "WiinUPro"
-        $wupProfile = "C:\Users\roisa\OneDrive\Documents\ProController_profile.wup"
+        $wupProfile = Join-Path $PSScriptRoot "..\config\ProController_profile.wup"
+        if (-not (Test-Path $wupProfile)) { $wupProfile = Join-Path $env:USERPROFILE "Documents\ProController_profile.wup" }
         if (-not ((Test-Path $wiinDir) -and (Test-Path $wupProfile))) { return }
 
         $prefsPath = Join-Path $wiinDir "prefs.config"
@@ -1316,11 +1317,11 @@ function Restart-SunshineInstance([string]$confRel, [int]$webUiPort = 0) {
 
     # Step 1  -  Try graceful stream close via REST (best-effort, ignore failures)
     # Apollo uses session-cookie auth for /api/* so this is opportunistic only
-    if ($webUiPort -gt 0) {
+    if ($webUiPort -gt 0 -and $env:APOLLO_WEBUI_USER -and $env:APOLLO_WEBUI_PASS) {
         try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
             [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-            $authHdr = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("sunshine:3764"))
+            $authHdr = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($env:APOLLO_WEBUI_USER):$($env:APOLLO_WEBUI_PASS)"))
             $req = [System.Net.HttpWebRequest]::Create("https://127.0.0.1:$webUiPort/api/terminate-session")
             $req.Method = "POST"; $req.Headers["Authorization"] = $authHdr; $req.Timeout = 2000
             $req.ContentLength = 0
@@ -1469,19 +1470,19 @@ function Test-WiredPeerReachable {
     try {
         # 1. Fast check: active TCP connection to Apollo-Xiaomi over direct-link IP (48189/48184)
         $tcpActive = Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object {
-            $_.LocalPort -in @(48189, 48184) -and $_.State -eq 'Established' -and $_.RemoteAddress -like "192.168.3.*"
+            $_.LocalPort -in @(48189, 48184) -and $_.State -eq 'Established' -and $_.RemoteAddress -like "10.77.2.*"
         }
         if ($tcpActive) {
             $script:wiredFailCount = 0
             return $true
         }
 
-        # 2. Active ICMP ping probe: 2 attempts x 250ms timeout to 192.168.3.2
+        # 2. Active ICMP ping probe: 2 attempts x 250ms timeout to 10.77.2.2
         $ping = New-Object System.Net.NetworkInformation.Ping
         $pingSuccess = $false
         for ($i = 0; $i -lt 2; $i++) {
             try {
-                $reply = $ping.Send("192.168.3.2", 250)
+                $reply = $ping.Send("10.77.2.2", 250)
                 if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
                     $pingSuccess = $true
                     break

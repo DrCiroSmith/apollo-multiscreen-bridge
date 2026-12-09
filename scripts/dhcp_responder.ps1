@@ -11,8 +11,8 @@
 
 $ErrorActionPreference = 'SilentlyContinue'
 
-$SERVER_IP     = "192.168.3.1"
-$OFFER_IP      = "192.168.3.2"
+$SERVER_IP     = "10.77.2.1"
+$OFFER_IP      = "10.77.2.2"
 $WIRED_ADAPTER = "Ethernet 2"
 $SUBNET_MASK   = [byte[]]@(255,255,255,0)
 $LEASE_SECS    = 86400           # 24 hours

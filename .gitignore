@@ -1,5 +1,7 @@
 # Local profiles (keep sample version tracked)
 config/profiles.json
+auth_verification.json
+sunshine_state.json
 
 # Logs & Temporary Files
 *.log

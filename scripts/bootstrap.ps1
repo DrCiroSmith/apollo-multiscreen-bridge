@@ -159,20 +159,37 @@ foreach ($prof in $rawJson.profiles) {
         Write-Host "  [=] Retaining existing config: $confPath"
     }
 
-    # 4. Firewall Automation - Always enforce Universal Inbound Allow rules
+    # 4. Firewall Automation - Enforce Wired-Only Isolation when enabled
     $ruleNameAllow = "Apollo $($prof.name) Allow"
+    $ruleNameBlock = "Block $($prof.name) WiredOnly"
     Remove-NetFirewallRule -DisplayName "$ruleNameAllow*" -ErrorAction SilentlyContinue
-    
-    $pBase = $prof.port_base
-    $tcpPorts = "$($pBase - 5),$pBase,$($pBase + 1),$($pBase + 21)"
-    $udpPorts = "$($pBase + 9),$($pBase + 10),$($pBase + 11),$($pBase + 13),$($pBase + 21)"
-
-    New-NetFirewallRule -DisplayName "$ruleNameAllow TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort ($tcpPorts -split ',') -Profile Any | Out-Null
-    New-NetFirewallRule -DisplayName "$ruleNameAllow UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort ($udpPorts -split ',') -Profile Any | Out-Null
-    Write-Host "  [+] Firewall enforced: Universal Inbound Allow ($pBase) on Profile Any" -ForegroundColor Cyan
-
-    # Clean up any legacy block rules
+    Remove-NetFirewallRule -DisplayName "$ruleNameBlock*" -ErrorAction SilentlyContinue
     Remove-NetFirewallRule -DisplayName "Block $($prof.name)*" -ErrorAction SilentlyContinue
+
+    $pBase = $prof.port_base
+    $tcpPorts = @("$($pBase - 5)", "$pBase", "$($pBase + 1)", "$($pBase + 21)")
+    $udpPorts = @("$($pBase + 9)-$($pBase + 13)", "$($pBase + 21)")
+
+    if ($prof.network.enforce_wired_only -eq $true -and $prof.network.interface_alias) {
+        $wiredAlias = $prof.network.interface_alias
+        New-NetFirewallRule -DisplayName "$ruleNameAllow TCP ($wiredAlias)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $wiredAlias -Profile Any | Out-Null
+        New-NetFirewallRule -DisplayName "$ruleNameAllow UDP ($wiredAlias)" -Direction Inbound -Action Allow -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $wiredAlias -Profile Any | Out-Null
+        New-NetFirewallRule -DisplayName "$ruleNameAllow Outbound TCP ($wiredAlias)" -Direction Outbound -Action Allow -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $wiredAlias -Profile Any | Out-Null
+        New-NetFirewallRule -DisplayName "$ruleNameAllow Outbound UDP ($wiredAlias)" -Direction Outbound -Action Allow -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $wiredAlias -Profile Any | Out-Null
+
+        $blockIfs = if ($prof.network.block_on_interfaces -and $prof.network.block_on_interfaces.Count -gt 0) { $prof.network.block_on_interfaces } else { @("Wi-Fi", "Tailscale") }
+        foreach ($bIf in $blockIfs) {
+            foreach ($dir in @("Inbound", "Outbound")) {
+                New-NetFirewallRule -DisplayName "$ruleNameBlock $dir TCP on $bIf" -Direction $dir -Action Block -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $bIf -Profile Any | Out-Null
+                New-NetFirewallRule -DisplayName "$ruleNameBlock $dir UDP on $bIf" -Direction $dir -Action Block -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $bIf -Profile Any | Out-Null
+            }
+        }
+        Write-Host "  [+] Firewall enforced: Wired-Only Allow on '$wiredAlias' + Block Inbound/Outbound on ($($blockIfs -join ', ')) [$pBase]" -ForegroundColor Cyan
+    } else {
+        New-NetFirewallRule -DisplayName "$ruleNameAllow TCP" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $tcpPorts -Profile Any | Out-Null
+        New-NetFirewallRule -DisplayName "$ruleNameAllow UDP" -Direction Inbound -Action Allow -Protocol UDP -LocalPort $udpPorts -Profile Any | Out-Null
+        Write-Host "  [+] Firewall enforced: Universal Inbound Allow ($pBase) on Profile Any" -ForegroundColor Cyan
+    }
 }
 
 Write-Host "`n[SUCCESS] Bootstrap complete. All instances synthesized with distinct UniqueIDs." -ForegroundColor Green

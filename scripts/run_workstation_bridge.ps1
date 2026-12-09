@@ -45,11 +45,40 @@ if ($sudoDev) {
     Write-Warning "  [!] SudoMaker Virtual Display Adapter not found in Device Manager!"
 }
 
-# 1. Stop all existing Sunshine processes cleanly
-Write-Host "`n>>> [1/5] Terminating Prior Sunshine Instances..." -ForegroundColor Yellow
-$priorProcs = Get-Process -Name "sunshine" -ErrorAction SilentlyContinue
-foreach ($p in $priorProcs) {
-    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+# 1. Stop all existing watchdogs & Sunshine processes cleanly
+Write-Host "`n>>> [1/5] Terminating Prior Watchdogs & Sunshine Instances..." -ForegroundColor Yellow
+try {
+    Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -eq "powershell.exe" -and $_.ProcessId -ne $PID -and
+        ($_.CommandLine -match "apollo_display_watcher|dhcp_responder")
+    } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
+
+$priorProcs = @(Get-Process -Name "sunshine" -ErrorAction SilentlyContinue)
+if ($priorProcs.Count -gt 0) {
+    if ($env:APOLLO_WEBUI_USER -and $env:APOLLO_WEBUI_PASS) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+        $quitAuth = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($env:APOLLO_WEBUI_USER):$($env:APOLLO_WEBUI_PASS)"))
+        foreach ($p in $profiles) {
+            try {
+                $req = [System.Net.HttpWebRequest]::Create("https://127.0.0.1:$($p.WebUI)/api/quit")
+                $req.Method = "POST"
+                $req.Headers["Authorization"] = $quitAuth
+                $req.Timeout = 1000
+                $req.ContentLength = 0
+                $null = $req.GetResponse()
+            } catch {}
+        }
+    }
+    $priorProcs | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
+    for ($w = 0; $w -lt 6; $w++) {
+        if (-not (Get-Process -Name "sunshine" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    foreach ($p in (Get-Process -Name "sunshine" -ErrorAction SilentlyContinue)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
 }
 if (Test-Path "C:\ApolloProject\supervisor.pid") {
     Remove-Item "C:\ApolloProject\supervisor.pid" -Force -ErrorAction SilentlyContinue
@@ -58,9 +87,18 @@ Start-Sleep -Milliseconds 600
 
 # 2. Sync credentials, paired client certificates, and unique IDs across all 3 profiles
 Write-Host "`n>>> [2/5] Synchronizing WebUI Credentials & Client Certificates..." -ForegroundColor Yellow
-$user = "sunshine"
-$salt = "T9XX4-Xx7GfqhKoT"
-$hash = "FFFBC585566BF982980FA854E7B681A2A55A320377F9D486685FF783EE38FA5A"
+$user = if ($env:APOLLO_WEBUI_USER) { $env:APOLLO_WEBUI_USER } else { "admin" }
+$salt = ""
+$hash = ""
+$baseStateFile = Join-Path $sunshineDir "config2\sunshine_state.json"
+if (Test-Path $baseStateFile) {
+    try {
+        $baseStateObj = Get-Content $baseStateFile -Raw | ConvertFrom-Json
+        if ($baseStateObj.username) { $user = $baseStateObj.username }
+        if ($baseStateObj.salt)     { $salt = $baseStateObj.salt }
+        if ($baseStateObj.password) { $hash = $baseStateObj.password }
+    } catch {}
+}
 
 # Harvest all known paired devices across state files
 $knownDevices = @{}
@@ -468,6 +506,52 @@ if (-not ([System.Management.Automation.PSTypeName]'SudoVDAProbeHelper').Type) {
     Add-Type -TypeDefinition $sudoProbeCode -ErrorAction SilentlyContinue
 }
 
+# Collapse any orphaned SudoVDA displays before probing/launching & enforce wired-only subnets/firewall
+try {
+    $ccdCollapse = [SudoVDAProbeHelper]::CollapseToInternal()
+    Write-Host "  [+] Collapsed orphaned virtual displays to Display 1 before startup (CCD: $ccdCollapse)" -ForegroundColor Green
+    Start-Sleep -Milliseconds 400
+} catch {}
+
+$wiredSpecs = @(
+    @{ Name = "Apollo-iMac";   Alias = "Ethernet";   IP = "10.77.1.1"; Metric = 5; Port = 48089 },
+    @{ Name = "Apollo-Xiaomi"; Alias = "Ethernet 2"; IP = "10.77.2.1"; Metric = 2; Port = 48189 }
+)
+foreach ($ws in $wiredSpecs) {
+    $nic = Get-NetAdapter -InterfaceAlias $ws.Alias -ErrorAction SilentlyContinue
+    if ($nic -and $nic.Status -eq "Up") {
+        $curIps = @(Get-NetIPAddress -InterfaceAlias $ws.Alias -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+        $hasOk = ($curIps | Where-Object { $_.IPAddress -eq $ws.IP -and $_.PrefixLength -eq 24 }).Count -gt 0
+        $hasExtra = ($curIps | Where-Object { $_.IPAddress -ne $ws.IP }).Count -gt 0
+        if (-not $hasOk -or $hasExtra) {
+            $curIps | ForEach-Object { Remove-NetIPAddress -InterfaceAlias $ws.Alias -IPAddress $_.IPAddress -Confirm:$false -ErrorAction SilentlyContinue }
+            Get-NetRoute -InterfaceAlias $ws.Alias -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+            New-NetIPAddress -InterfaceAlias $ws.Alias -IPAddress $ws.IP -PrefixLength 24 -ErrorAction SilentlyContinue | Out-Null
+        }
+        Get-NetRoute -InterfaceAlias $ws.Alias -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+        Set-DnsClientServerAddress -InterfaceAlias $ws.Alias -ResetServerAddresses -ErrorAction SilentlyContinue
+        Set-NetIPInterface -InterfaceAlias $ws.Alias -InterfaceMetric $ws.Metric -ErrorAction SilentlyContinue
+        Write-Host "  [+] Enforced direct-cable subnet: '$($ws.Alias)' -> $($ws.IP)/24 (No Gateway, No DNS)" -ForegroundColor Green
+    }
+    $pBase = $ws.Port
+    $tcpPorts = @("$($pBase - 5)", "$pBase", "$($pBase + 1)", "$($pBase + 21)")
+    $udpPorts = @("$($pBase + 9)-$($pBase + 13)", "$($pBase + 21)")
+    $ruleAllow = "Apollo $($ws.Name) Allow"
+    $ruleBlock = "Block $($ws.Name) WiredOnly"
+    Remove-NetFirewallRule -DisplayName "$ruleAllow*" -ErrorAction SilentlyContinue
+    Remove-NetFirewallRule -DisplayName "$ruleBlock*" -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName "$ruleAllow TCP ($($ws.Alias))" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $ws.Alias -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    New-NetFirewallRule -DisplayName "$ruleAllow UDP ($($ws.Alias))" -Direction Inbound -Action Allow -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $ws.Alias -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    New-NetFirewallRule -DisplayName "$ruleAllow Outbound TCP ($($ws.Alias))" -Direction Outbound -Action Allow -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $ws.Alias -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    New-NetFirewallRule -DisplayName "$ruleAllow Outbound UDP ($($ws.Alias))" -Direction Outbound -Action Allow -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $ws.Alias -Profile Any -ErrorAction SilentlyContinue | Out-Null
+    foreach ($bIf in @("Wi-Fi", "Tailscale")) {
+        foreach ($dir in @("Inbound", "Outbound")) {
+            New-NetFirewallRule -DisplayName "$ruleBlock $dir TCP on $bIf" -Direction $dir -Action Block -Protocol TCP -LocalPort $tcpPorts -InterfaceAlias $bIf -Profile Any -ErrorAction SilentlyContinue | Out-Null
+            New-NetFirewallRule -DisplayName "$ruleBlock $dir UDP on $bIf" -Direction $dir -Action Block -Protocol UDP -LocalPort $udpPorts -InterfaceAlias $bIf -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        }
+    }
+}
+
 function Test-EncoderReady([string]$filePath, [string]$encoderType, [DateTime]$spawnTime) {
     if (-not (Test-Path $filePath)) { return $false }
     try {
@@ -658,11 +742,12 @@ Get-Process -Name "sunshine" -ErrorAction SilentlyContinue | ForEach-Object {
 }
 Set-TrayPromotion
 
-# 5. Verify HTTP Basic Auth Acceptance on All Active Instances
-Write-Host "`n>>> [5/5] Verifying HTTP Basic Auth (sunshine:3764) on all WebUIs..." -ForegroundColor Yellow
+# 5. Verify HTTP Basic Auth Acceptance on All Active Instances (when APOLLO_WEBUI_PASS is set)
+Write-Host "`n>>> [5/5] Verifying WebUI Reachability..." -ForegroundColor Yellow
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
-$authHeader = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:3764"))
+$webPass = if ($env:APOLLO_WEBUI_PASS) { $env:APOLLO_WEBUI_PASS } else { "" }
+$authHeader = "Basic " + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${user}:${webPass}"))
 
 $authResults = @()
 
@@ -719,9 +804,9 @@ Get-Process -Name "powershell" -ErrorAction SilentlyContinue | Where-Object {
     try { (Get-WmiObject Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -like "*dhcp_responder*" } catch { $false }
 } | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
 
-# Launch Lightweight DHCP Responder for Ethernet 2 (192.168.3.1 → offers 192.168.3.2, NO router option)
+# Launch Lightweight DHCP Responder for Ethernet 2 (10.77.2.1 -> offers 10.77.2.2, NO router option)
 # This gives the Xiaomi Pad 7 Pro an IP on the wired subnet without overriding its Wi-Fi default gateway
-Write-Host "  [>] Launching Apollo DHCP Responder for Ethernet 2 (192.168.3.1:67)..." -ForegroundColor Cyan
+Write-Host "  [>] Launching Apollo DHCP Responder for Ethernet 2 (10.77.2.1:67)..." -ForegroundColor Cyan
 $dhcpCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\ApolloProject\dhcp_responder.ps1"
 $dhcpStartup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly
 $dhcpRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
@@ -730,9 +815,9 @@ $dhcpRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Argumen
     ProcessStartupInformation = $dhcpStartup
 }
 if ($dhcpRes.ReturnValue -eq 0) {
-    Write-Host "  [+] DHCP Responder started (PID: $($dhcpRes.ProcessId)) → will offer 192.168.3.2/24 to Xiaomi Pad" -ForegroundColor Green
+    Write-Host "  [+] DHCP Responder started (PID: $($dhcpRes.ProcessId)) -> will offer 10.77.2.2/24 to Xiaomi Pad" -ForegroundColor Green
 } else {
-    Write-Warning "  [!] DHCP Responder failed to start (code $($dhcpRes.ReturnValue)) — wired IP assignment will fail"
+    Write-Warning "  [!] DHCP Responder failed to start (code $($dhcpRes.ReturnValue)) - wired IP assignment will fail"
 }
 
 # Launch Dynamic Display Topology Watchdog decoupled in background
@@ -751,7 +836,8 @@ $wiinUProBin = "C:\Program Files\WiinUPro\WiinUPro.exe"
 if (Test-Path $wiinUProBin) {
     # Ensure any current 057E/0330 Bluetooth HID instance has autoConnect + default XInput profile configured
     $wiinDir = Join-Path $env:APPDATA "WiinUPro"
-    $wupProfile = "C:\Users\roisa\OneDrive\Documents\ProController_profile.wup"
+    $wupProfile = Join-Path $PSScriptRoot "..\config\ProController_profile.wup"
+    if (-not (Test-Path $wupProfile)) { $wupProfile = Join-Path $env:USERPROFILE "Documents\ProController_profile.wup" }
     $prefsPath = Join-Path $wiinDir "prefs.config"
     if ((Test-Path $wiinDir) -and (Test-Path $wupProfile)) {
         try {

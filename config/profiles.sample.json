@@ -37,14 +37,18 @@
       },
       "network": {
         "interface_alias": "Ethernet",
-        "subnet": "192.168.13.0/24",
-        "host_ip": "192.168.13.1",
+        "subnet": "10.77.1.0/24",
+        "host_ip": "10.77.1.1",
         "priority_metric": 5,
-        "enforce_wired_only": false,
-        "block_on_interfaces": []
+        "enforce_wired_only": true,
+        "block_on_interfaces": [
+          "Wi-Fi",
+          "Tailscale"
+        ]
       },
       "encoder": "nvenc",
-      "role": "Display 3: Secondary monitor - dedicated Cat 8 direct RJ45 (3840x2160 @ 60Hz)."
+      "moonlight_uri": "moonlight://10.77.1.1:48089/?app=Desktop",
+      "role": "Display 3: Secondary monitor - dedicated Cat 8 direct RJ45 (3840x2160 @ 60Hz, wired-only)."
     },
     {
       "id": "xiaomi",
@@ -74,18 +78,18 @@
       },
       "network": {
         "interface_alias": "Ethernet 2",
-        "subnet": "192.168.3.0/24",
-        "host_ip": "192.168.3.1",
-        "wifi_subnet": "192.168.1.0/24",
-        "tailscale_subnet": "100.0.0.0/8",
+        "subnet": "10.77.2.0/24",
+        "host_ip": "10.77.2.1",
         "priority_metric": 2,
-        "wifi_metric_when_roaming": 30,
-        "enforce_wired_only": false,
-        "block_on_interfaces": []
+        "enforce_wired_only": true,
+        "block_on_interfaces": [
+          "Wi-Fi",
+          "Tailscale"
+        ]
       },
       "encoder": "nvenc",
-      "moonlight_uri": "moonlight://<host-ip>:48189/?app=Desktop",
-      "role": "Display 2: Unified Xiaomi Pad 7 Pro instance over BOTH USB-C wired and Wi-Fi / Tailscale."
+      "moonlight_uri": "moonlight://10.77.2.1:48189/?app=Desktop",
+      "role": "Display 2: Xiaomi Pad 7 Pro instance over dedicated USB-C RNDIS/Ethernet 2 (10.77.2.1:48189, wired-only)."
     },
     {
       "id": "firetv-mirror",
