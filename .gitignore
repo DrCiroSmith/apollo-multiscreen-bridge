@@ -3,10 +3,19 @@ config/profiles.json
 auth_verification.json
 sunshine_state.json
 
+# Python & Virtual Environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
 # Logs & Temporary Files
 *.log
 .tmp/
 *.tmp
+assets/readme_rendered_*.png
 
 # Snapshots & Local Backups
 backups/
